@@ -2,6 +2,12 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [1.2.17] - 2026-11-30
+
+### Fixed
+- **Omarchy System Dark Theme Detection & Hermetic Test Isolation (`src/theme.cpp`, `bin/test`, `pkgbuild/PKGBUILD`, `pkgbuild/PKGBUILD.aur`, `tests/imsg_tests.cpp`, #93 / #96):** Prefer Omarchy's authoritative `colors.toml` (`~/.local/state/omarchy/current/theme/colors.toml` / `~/.config/omarchy/current/theme/colors.toml`) before `QStyleHints::colorScheme()` in `system` theme mode so BluePill reliably starts in dark mode even when launched before `xdg-desktop-portal` settles on Hyprland/Wayland. Isolated `HOME` and `XDG_*` directories in `bin/test`, `PKGBUILD`, and `PKGBUILD.aur` to fix AUR source package test failures on hosts with active Omarchy/BluePill configs.
+- **Comprehensive Security, Stability, UI, Server & Packaging Audit Fixes (`src/Main.qml`, `src/backend.{h,cpp}`, `src/spellchecker.cpp`, `server/bluepill_server.py`, `server/macos/BluePillEmojiTapback.m`, `packaging/build-deb.sh`, `imsg.pro`, #94 / #95):** Resolved security, crash, QML UI, relay server, macOS helper, and Debian packaging audit findings.
+
 ## [1.2.16] - 2026-11-25
 
 ### Added
