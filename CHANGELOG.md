@@ -2,6 +2,14 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [1.2.18] - 2026-12-01
+
+### Fixed
+- **Adversarial Security, Stability, QML, Relay Server, macOS Helper, Packaging & Docs Audit (`src/`, `server/`, `pkgbuild/`, `packaging/`, `docs/`, #97 / #98 / #99):**
+  - **Desktop Client & QML (`src/backend.{h,cpp}`, `src/main.cpp`, `src/spellchecker.cpp`, `src/theme.cpp`, `src/Main.qml`, `tests/imsg_tests.cpp`):** Hardened SSRF/URL validation, auth/password scrubbing, path traversal checks, temp file permissions, socket/process lifecycle, WAV integer overflow guard, `Main.qml` `isFromMe`/attachment URL/modal/shortcut/regex bugs, and expanded unit test coverage.
+  - **Python Relay Server & macOS Helper (`server/bluepill_server.py`, `server/macos/BluePillEmojiTapback.m`):** Hardened `ThreadingHTTPServer` concurrency/caches, atomic `0o600` config/state writes, `_chat_state_lock`, Socket.IO `sid` validation, `int(...)` HTTP 400 validation, attachment root containment, `osascript --` injection protection, ICS escaping, `NSArray` attachment checks, split TCP JSON newline handling, and `chatGuid` PII log redaction.
+  - **Packaging, CI & Docs/SEO (`pkgbuild/`, `packaging/`, `README.md`, `docs/`, `.github/`):** Added missing `qt6-multimedia`/`qml6-module-qtquick-effects`/`IMSG_UNIT_TEST=1` dependencies, fixed `.SRCINFO` checksums and `ai-pr-review.yml` `cppcheck`/`qmllint` checks, resolved duplicate-canonical SEO conflicts, updated stale docs references, and fixed mobile layout overflow.
+
 ## [1.2.17] - 2026-11-30
 
 ### Fixed

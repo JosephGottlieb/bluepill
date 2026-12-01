@@ -38,7 +38,7 @@ def get_version(repo_root: str) -> str:
                 m = re.search(r"project\s*\(\s*bluepill\s+VERSION\s+([0-9.]+)", line)
                 if m:
                     return m.group(1)
-    return "1.2.17"
+    return "1.2.18"
 
 
 def rewrite_doc_links_for_pages(html_text: str) -> str:
