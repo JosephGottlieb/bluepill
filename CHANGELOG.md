@@ -2,6 +2,17 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [1.2.19] - 2026-12-01
+
+### Added
+- **In-Chat Video Playback (`#104`):** Inline video cards with poster previews, optional `QtMultimedia` `VideoPlayerView.qml` in-app player, and server `?preview=1` poster extraction + `HEAD` streaming headers.
+- **Unified iCloud Hub UI (`#105`):** Reusable `ThemedButton.qml` and `ThemedConfirmPopup.qml` components across iCloud Photos, Calendar, and Notes.
+- **iCloud-Synced Deletion (`#106`):** Native macOS `Notes.app`, `Calendar.app`, and `Photos.app` deletion endpoints with tombstone/cache refresh and confirmation popups.
+- **Linux Auto-Updater & Deleted-Message Sync (`#102`):** `systemd-run --user` `NoNewPrivs` escape with manual copy fallback, real-time iPhone `Recently Deleted` / Undo Send reconciliation, and strict full-version release gate.
+
+### Fixed
+- **ISOBMFF `ftyp` Misdetection (`#104`):** Stopped converting `.mov`/`.mp4`/`.m4v` video attachments into static `.mov.jpg` files and fixed `openAttachment()` post-download open handling.
+
 ## [1.2.18] - 2026-12-01
 
 ### Fixed
