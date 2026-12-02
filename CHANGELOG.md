@@ -2,6 +2,20 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [1.2.20] - 2026-12-02
+
+### Added
+- **In-Chat YouTube & Web Video Playback (`#116`):** Inline clickable embed cards for YouTube, Vimeo, and direct video links with SSRF-hardened `yt-dlp` stream resolution, DNS rebinding guards, request deduplication/timeout/cancel lifecycle, and in-app `VideoPlayerView.qml` playback with volume/mute and fullscreen controls.
+- **Unified `BluePillPhotoHelper.app` & `bluepill-server setup-permissions` (`#113`):** Native universal macOS PhotoKit + Apple Events helper bundle for Photos, Notes, and Calendar Automation alongside guided TCC preflight (`setup-permissions`).
+- **Zero-Popup `BluePill Trash` Album Mode (`#113`):** Non-destructive iCloud Photos deletion fallback using a dedicated `BluePill Trash` album so photo removals never trigger blocking macOS Photos confirmation popups.
+- **Automated Release Notes & Arch `bluepill-bin` Upgrades (`#109`):** Automatically publishes `CHANGELOG.md` release notes in GitHub Releases and adds `pacman --ask 4` conflict handling for seamless `bluepill-bin` upgrades.
+
+### Security
+- **Resolved All 7 CodeQL High Security Alerts (`#114`):** Redacted sensitive tokens, credentials, and auth material from server logs (`py/clear-text-logging-sensitive-data`), removed insecure protocol downgrades (`py/insecure-protocol`), and hardened URL/host filtering (`py/bad-tag-filter`).
+
+### Fixed
+- **Video Cache Self-Healing (`#113`):** Automatically cleans up and migrates stale legacy `.mov.jpg` / `.mp4.jpg` sidecars to `.poster.jpg` and prioritizes real cached video streams over legacy image conversions.
+
 ## [1.2.19] - 2026-12-01
 
 ### Added
