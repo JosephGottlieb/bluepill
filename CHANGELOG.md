@@ -2,6 +2,16 @@
 
 All notable changes to **BluePill** (`bluepill` / `imsg`) are documented in this file.
 
+## [1.2.21] - 2026-12-03
+
+### Added
+- **Reaction Toggle-Off & Error Feedback (`#122`):** Clicking your own existing tapback reaction now toggles it off, and failed reaction sends display an inline error toast and log entry instead of failing silently.
+- **Automatic First-Run macOS Startup Permission Prompting & Status API (`#122`):** On startup, `bluepill-server` automatically prompts once per `BluePillHelperVersion` for undetermined macOS **Photos**, **Notes**, and **Calendar** TCC permissions and exposes a non-blocking cached `permissions` summary in `GET /api/v1/server/info`.
+- **TCC-Preserving `BluePillPhotoHelper.app` Upgrades (`#118`):** Skips overwriting an existing valid `BluePillPhotoHelper.app` when `BluePillHelperVersion` is unchanged (with `--force-helper` to override) and adds optional Apple Developer ID signing in release workflows so macOS Privacy & Security grants survive upgrades.
+
+### Fixed
+- **Right-Click Message Reaction Clicks (`#122`):** Fixed right-click tapback reaction clicks being dropped by `ListView` mouse-grab stealing via `preventStealing`, `interactive` gating, scroll-arrow overlap fixes, and `qmllint`-clean layout sizing.
+
 ## [1.2.20] - 2026-12-02
 
 ### Added
