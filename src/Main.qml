@@ -63,7 +63,22 @@ ApplicationWindow {
     }
     // The unsent draft that was in the composer when editing started
     property string preEditDraft: ""
+    // Set while the app (not the user) changes the composer text, so it isn't announced as typing.
+    // Every restore of a draft or caption goes through setComposerTextQuietly(); text the user
+    // inserts (emoji, autocomplete, spelling fixes) is a real edit and is announced.
+    property bool quietComposerChange: false
+    function setComposerTextQuietly(text) {
+        root.quietComposerChange = true
+        composerInput.text = text
+        root.quietComposerChange = false
+    }
+    // Text handed back after a failed send, added to a draft without replacing it
+    function withRecoveredText(draft, text) {
+        return (draft || "").trim().length > 0 ? draft + "\n" + text : text
+    }
     function startEditing(guid, text) {
+        // One edit at a time: leave Send Later (and any scheduled-message edit) first
+        root.disarmSendLater()
         root.replyTargetGuid = ""
         root.replyTargetSender = ""
         root.replyTargetText = ""
@@ -71,21 +86,157 @@ ApplicationWindow {
         effectMenuPopup.visible = false
         scheduleMenuPopup.visible = false
         root.editTargetGuid = guid
-        composerInput.text = text || ""
+        root.setComposerTextQuietly(text || "")
         composerInput.forceActiveFocus()
         composerInput.cursorPosition = composerInput.text.length
     }
     function cancelEditing() {
         if (root.editTargetGuid === "") return
         root.editTargetGuid = ""
-        composerInput.text = root.preEditDraft
+        root.setComposerTextQuietly(root.preEditDraft)
         root.preEditDraft = ""
     }
     property var stagedAttachments: []
     property string stagedAttachmentPath: ""
     property string stagedAttachmentName: ""
     property string stagedAttachmentChatGuid: ""
+    // Material Design Icons (24×24 paths) shared by icon-only toolbar buttons
+    readonly property var icons: ({
+        minus: "M19,13H5V11H19V13Z",
+        plus: "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
+        arrowUp: "M13,20H11V8L5.5,13.5L4.08,12.08L12,4.16L19.92,12.08L18.5,13.5L13,8V20Z",
+        check: "M21,7L9,19L3.5,13.5L4.91,12.09L9,16.17L19.59,5.59L21,7Z",
+        copy: "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z",
+        fs: "M5,5H10V7H7V10H5V5M14,5H19V10H17V7H14V5M17,14H19V19H14V17H17V14M10,17V19H5V14H7V17H10Z",
+        fsExit: "M14,14H19V16H16V19H14V14M5,14H10V19H8V16H5V14M8,5H10V10H5V8H8V5M19,8V10H14V5H16V8H19Z",
+        close: "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z",
+        openNew: "M14,3V5H17.59L7.76,14.83L9.17,16.24L19,6.41V10H21V3M19,19H5V5H12V3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V12H19V19Z",
+        trash: "M9,3V4H4V6H5V19A2,2 0 0,0 7,21H17A2,2 0 0,0 19,19V6H20V4H15V3H9M7,6H17V19H7V6M9,8V17H11V8H9M13,8V17H15V8H13Z",
+        refresh: "M17.65,6.35C16.2,4.9 14.21,4 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20C15.73,20 18.84,17.45 19.73,14H17.65C16.83,16.33 14.61,18 12,18A6,6 0 0,1 6,12A6,6 0 0,1 12,6C13.66,6 15.14,6.69 16.22,7.78L13,11H20V4L17.65,6.35Z",
+        share: "M12,1L8,5H11V14H13V5H16M18,23H6C4.89,23 4,22.1 4,21V9A2,2 0 0,1 6,7H9V9H6V21H18V9H15V7H18A2,2 0 0,1 20,9V21A2,2 0 0,1 18,23Z",
+        download: "M5,20H19V18H5M19,9H15V3H9V9H5L12,16L19,9Z"
+    })
     property string pendingSendEffectId: ""
+    // Send Later: when armed, Send schedules the composer text for this time instead of sending it
+    property double armedSendAtMs: 0
+    property string editingScheduleId: ""
+    // The unsent draft that was in the composer when a scheduled message was opened for editing,
+    // and its effect and reply target (the edit loads the schedule's own)
+    property string preScheduleEditDraft: ""
+    property var preScheduleEditMeta: ({})
+    readonly property var sendEffects: [
+        { name: "💥 " + i18n.tr("Slam"), id: "com.apple.MobileSMS.expressivesend.impact" },
+        { name: "📢 " + i18n.tr("Loud"), id: "com.apple.MobileSMS.expressivesend.loud" },
+        { name: "🪶 " + i18n.tr("Gentle"), id: "com.apple.MobileSMS.expressivesend.gentle" },
+        { name: "🕵️ " + i18n.tr("Invisible Ink"), id: "com.apple.MobileSMS.expressivesend.invisibleink" },
+        { name: "🎉 " + i18n.tr("Confetti"), id: "com.apple.messages.effect.CKConfettiEffect" },
+        { name: "✨ " + i18n.tr("Lasers"), id: "com.apple.messages.effect.CKLasersEffect" },
+        { name: "🎆 " + i18n.tr("Fireworks"), id: "com.apple.messages.effect.CKFireworksEffect" },
+        { name: "🗣️ " + i18n.tr("Echo"), id: "com.apple.messages.effect.CKEchoEffect" }
+    ]
+    // An effect picked from the effects menu: sends the composer text with it now, or, with
+    // Send Later armed, schedules it with the effect (no text yet: the effect waits for Send)
+    function pickSendEffect(effect) {
+        if (backend.selectedChatGuid.length === 0 || root.editTargetGuid !== "") return
+        effectMenuPopup.visible = false
+        var txt = composerInput.text.trim()
+        if (txt.length === 0 || root.armedSendAtMs > 0) {
+            root.pendingSendEffectId = effect.id
+            root.pendingSendEffectName = effect.name
+            if (txt.length === 0) composerInput.forceActiveFocus()
+            else root.sendComposerContent()
+            return
+        }
+        root.pendingSendEffectId = ""
+        root.pendingSendEffectName = ""
+        backend.sendMessageWithEffect(txt, effect.id, root.replyTargetGuid)
+        root.triggerExpressiveEffect(effect.id || effect.name)
+        composerInput.text = ""
+        root.showEmojiPicker = false
+        root.emojiAutocompleteResults = []
+        root.replyTargetGuid = ""
+        root.replyTargetSender = ""
+        root.replyTargetText = ""
+        messageListView.scrollToBottom()
+    }
+    function sendEffectName(effectId) {
+        for (var i = 0; i < root.sendEffects.length; ++i)
+            if (root.sendEffects[i].id === effectId) return root.sendEffects[i].name
+        return effectId
+    }
+    function composerMeta() {
+        return { effectId: root.pendingSendEffectId, effectName: root.pendingSendEffectName,
+                 replyGuid: root.replyTargetGuid, replySender: root.replyTargetSender, replyText: root.replyTargetText }
+    }
+    function setComposerMeta(m) {
+        m = m || {}
+        root.pendingSendEffectId = m.effectId || ""
+        root.pendingSendEffectName = m.effectName || ""
+        root.replyTargetGuid = m.replyGuid || ""
+        root.replyTargetSender = m.replySender || ""
+        root.replyTargetText = m.replyText || ""
+    }
+    property double scheduleNowMs: Date.now()
+    Timer {
+        interval: 15000
+        repeat: true
+        running: root.armedSendAtMs > 0 || backend.scheduledMessages.length > 0
+        triggeredOnStart: true
+        onTriggered: root.scheduleNowMs = Date.now()
+    }
+    function relativeSendLabel(sendAtMs) {
+        void(root.scheduleNowMs)
+        var mins = Math.round((sendAtMs - Date.now()) / 60000)
+        if (mins <= 0) return i18n.tr("Sending now")
+        if (mins < 60) return i18n.tr("Sends in %1 min").arg(mins)
+        var at = new Date(sendAtMs)
+        var hours = Math.floor(mins / 60), rem = mins % 60
+        if (hours < 12) return rem > 0 ? i18n.tr("Sends in %1 hr %2 min").arg(hours).arg(rem) : i18n.tr("Sends in %1 hr").arg(hours)
+        var tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1)
+        var time = Qt.formatTime(at, Locale.ShortFormat)
+        if (at.toDateString() === new Date().toDateString()) return i18n.tr("Sends today at %1").arg(time)
+        if (at.toDateString() === tomorrow.toDateString()) return i18n.tr("Sends tomorrow at %1").arg(time)
+        return i18n.tr("Sends %1").arg(Qt.formatDateTime(at, "ddd MMM d, ") + time)
+    }
+    function armSendLater(sendAtMs) {
+        root.armedSendAtMs = sendAtMs
+        if (!firstRunOnboardingModal.visible) composerInput.forceActiveFocus()
+    }
+    function disarmSendLater() {
+        var wasEditing = root.editingScheduleId !== ""
+        root.armedSendAtMs = 0
+        root.editingScheduleId = ""
+        if (wasEditing) {
+            root.setComposerTextQuietly(root.preScheduleEditDraft)
+            root.setComposerMeta(root.preScheduleEditMeta)
+            root.preScheduleEditDraft = ""
+            root.preScheduleEditMeta = ({})
+        }
+    }
+    function editScheduledMessage(item) {
+        if (!item) return
+        // One edit at a time: drop a sent-message edit so Send can't apply this text to it
+        root.cancelEditing()
+        if (root.editingScheduleId === "") {
+            root.preScheduleEditDraft = composerInput.text
+            root.preScheduleEditMeta = root.composerMeta()
+        }
+        root.editingScheduleId = item.id
+        root.armedSendAtMs = item.sendAtMs
+        root.setComposerTextQuietly(item.text)
+        // Load the schedule's own effect and reply so saving keeps them
+        var replyGuid = item.replyToGuid || ""
+        var replied = replyGuid.length > 0 ? backend.messages[backend.messageIndexForGuid(replyGuid)] : undefined
+        root.setComposerMeta({
+            effectId: item.effectId || "",
+            effectName: item.effectId ? root.sendEffectName(item.effectId) : "",
+            replyGuid: replyGuid,
+            replySender: replied ? (replied.senderName || "") : "",
+            replyText: replied ? (replied.text || "") : (replyGuid.length > 0 ? i18n.tr("an earlier message") : "")
+        })
+        composerInput.cursorPosition = composerInput.text.length
+        composerInput.forceActiveFocus()
+    }
     property string pendingSendEffectName: ""
     property var chatAttachmentDrafts: ({})
     property var chatDrafts: ({})
@@ -374,11 +525,7 @@ ApplicationWindow {
     function restoreRejectedCaptionForSelectedChat() {
         var cap = root.rejectedCaptionForSelectedChat()
         if (!cap || root.editTargetGuid !== "") return
-        if (composerInput.text.trim().length === 0) {
-            composerInput.text = cap
-        } else {
-            composerInput.text = composerInput.text + "\n" + cap
-        }
+        root.setComposerTextQuietly(root.withRecoveredText(composerInput.text, cap))
         root.clearRejectedCaptionForSelectedChat()
         if (!firstRunOnboardingModal.visible) {
             composerInput.forceActiveFocus()
@@ -407,6 +554,44 @@ ApplicationWindow {
             }
             root.chatAttachmentDrafts = attDrafts
         }
+    }
+
+    // Photos & files picked with "+" → Files… or dropped onto the window. Files for the
+    // open conversation join the composer's staged attachments; others wait in that chat's draft.
+    function stageIncomingFiles(paths, chatGuid) {
+        var cur = backend.selectedChatGuid || ""
+        var target = (chatGuid && chatGuid.length > 0) ? chatGuid : cur
+        if (!paths || paths.length === 0 || target.length === 0) return
+        var isOpenChat = cur.length > 0 && (target === cur || backend.isSameConversation(target, cur))
+        var added = 0
+        for (var i = 0; i < paths.length; ++i) {
+            if (!paths[i] || paths[i].length === 0) continue
+            var name = paths[i].split("/").pop()
+            if (isOpenChat) root.stageAttachment(paths[i], name, cur)
+            else root.stageAttachmentToInactiveDraft(paths[i], name, target)
+            added++
+        }
+        if (added === 0) return
+        if (isOpenChat) {
+            root.showToast("📎 " + (added > 1 ? i18n.tr("%1 attachments staged — press Enter or Send").arg(added)
+                                               : i18n.tr("Attachment staged — press Enter or Send")))
+            composerInput.forceActiveFocus()
+        }
+    }
+    // Contact shared from a card with "Send in Messages…": staged in the next conversation picked.
+    // Esc cancels it, and it expires after two minutes so it can't surface in a later chat.
+    property string pendingSharedContactPath: ""
+    Timer {
+        id: pendingSharedContactTimer
+        interval: 120000
+        running: root.pendingSharedContactPath.length > 0
+        onTriggered: root.pendingSharedContactPath = ""
+    }
+    function stagePendingSharedContact(chatGuid) {
+        if (!chatGuid || chatGuid.length === 0 || root.pendingSharedContactPath.length === 0) return
+        var sharePath = root.pendingSharedContactPath
+        root.pendingSharedContactPath = ""
+        Qt.callLater(function() { root.stageIncomingFiles([sharePath], chatGuid) })
     }
 
     function clearStagedAttachment() {
@@ -448,9 +633,44 @@ ApplicationWindow {
             var editGuid = root.editTargetGuid
             var edited = composerInput.text.trim()
             root.editTargetGuid = ""
-            composerInput.text = root.preEditDraft
+            root.setComposerTextQuietly(root.preEditDraft)
             root.preEditDraft = ""
             if (edited.length > 0) backend.editMessage(editGuid, edited)
+            return
+        }
+        if (root.armedSendAtMs > 0) {
+            var schedText = composerInput.text.trim()
+            if (schedText.length === 0) {
+                root.showToast(i18n.tr("Type a message to send later"))
+                return
+            }
+            // The relay schedules text (with an effect and reply); it can't hold attachments
+            if ((root.stagedAttachments.length > 0 || root.stagedAttachmentPath.length > 0)
+                    && root.isStagedAttachmentForChat(backend.selectedChatGuid)) {
+                root.showToast("⚠ " + i18n.tr("Send Later can't include attachments yet. Send them now, or remove them first"))
+                return
+            }
+            // Armed long enough ago that the chosen time has passed: ask again rather than send now
+            if (root.armedSendAtMs <= Date.now() + 30000) {
+                root.showToast("🕒 " + i18n.tr("That time has passed. Pick a new time"))
+                composerAppsMenu.visible = false
+                effectMenuPopup.visible = false
+                scheduleMenuPopup.visible = true
+                return
+            }
+            var wasEdit = root.editingScheduleId !== ""
+            backend.scheduleMessage(schedText, root.armedSendAtMs, root.editingScheduleId,
+                                    root.pendingSendEffectId, root.replyTargetGuid)
+            var when = root.relativeSendLabel(root.armedSendAtMs)
+            root.armedSendAtMs = 0
+            root.editingScheduleId = ""
+            // After an edit, bring back the draft (and its effect and reply) it replaced
+            root.setComposerMeta(wasEdit ? root.preScheduleEditMeta : ({}))
+            root.setComposerTextQuietly(wasEdit ? root.preScheduleEditDraft : "")
+            root.preScheduleEditDraft = ""
+            root.preScheduleEditMeta = ({})
+            root.showToast("🕒 " + (wasEdit ? i18n.tr("Scheduled message updated") : i18n.tr("Scheduled")) + " · " + when)
+            messageListView.scrollToBottom()
             return
         }
         var activeAttachments = (root.stagedAttachments && root.stagedAttachments.length > 0)
@@ -608,6 +828,9 @@ ApplicationWindow {
     function focusAndScrollChat() {
         messageListView.scrollToBottom()
         composerInput.forceActiveFocus()
+        // Picking the conversation that's already open doesn't change the selection, so a contact
+        // waiting to be shared is staged here too
+        root.stagePendingSharedContact(backend.selectedChatGuid)
     }
 
     function scrollMessagesPageUp() {
@@ -785,6 +1008,17 @@ ApplicationWindow {
         { keys: "Esc", desc: "Dismiss popup, pin, or search" },
         { keys: "Ctrl+Q", desc: "Quit application" }
     ]
+    // Text the relay synthesizes for attachment-only messages ("📷 Photo", "🎙️ Audio Message"…).
+    // The attachment itself already shows that, so the bubble shouldn't repeat it as a caption.
+    function isAttachmentPlaceholderText(m) {
+        var t = ((m && m.text) || "").trim()
+        if (t.length === 0) return false
+        if (m.hasImageAttachment && (t === "📷 Photo" || /^📷 \d+ Photos$/.test(t))) return true
+        if (m.videoAttachments && m.videoAttachments.length > 0 && (t === "🎬 Video" || t === "🎥 Video" || /^🎬 \d+ Videos$/.test(t))) return true
+        var hasAudio = (m.attachments || []).some(function(a) { return a.isAudio === true })
+        return hasAudio && /^(🎙️?|🎤)?\s*(Audio Message|Voice Memo)$/.test(t)
+    }
+
     readonly property var filteredShortcutsCatalog: {
         var q = (root.shortcutsSearchQuery || "").trim().toLowerCase()
         if (q.length === 0) return root.shortcutsCatalog
@@ -1276,6 +1510,7 @@ ApplicationWindow {
     }
     function closeContactInfo() {
         if (!root.showContactInfo) return
+        contactShareMenu.visible = false
         root.showContactInfo = false
         if (backend.selectedChatGuid.length > 0) composerInput.forceActiveFocus()
     }
@@ -1565,7 +1800,7 @@ ApplicationWindow {
             root.lastDraftChatGuid = currentGuid
             var savedDraft = root.resolveSavedDraftForChat(currentGuid)
             if (savedDraft.length > 0 && composerInput.text !== savedDraft) {
-                composerInput.text = savedDraft
+                root.setComposerTextQuietly(savedDraft)
             }
         }
     }
@@ -1579,6 +1814,30 @@ ApplicationWindow {
         function onToastMessage(text) {
             root.activeToastText = text
             toastTimer.restart()
+        }
+        function onDroppedAttachmentReady(path, chatGuid) {
+            root.stageIncomingFiles([path], chatGuid)
+        }
+        // The relay rejected a schedule: hand the text back without replacing anything.
+        // Open chat: into the composer, or into the draft an edit is holding aside.
+        // Another chat: into that chat's saved draft, so it's there on return.
+        function onScheduledMessageFailed(chatGuid, text) {
+            if (!text || text.length === 0) return
+            if (backend.isSameConversation(chatGuid, backend.selectedChatGuid)) {
+                if (root.editTargetGuid !== "") {
+                    root.preEditDraft = root.withRecoveredText(root.preEditDraft, text)
+                } else if (root.editingScheduleId !== "") {
+                    root.preScheduleEditDraft = root.withRecoveredText(root.preScheduleEditDraft, text)
+                } else {
+                    root.setComposerTextQuietly(root.withRecoveredText(composerInput.text, text))
+                    composerInput.cursorPosition = composerInput.text.length
+                }
+                return
+            }
+            var key = backend.resolveCanonicalChatGuid(chatGuid) || chatGuid
+            var drafts = root.chatDrafts || ({})
+            drafts[key] = root.withRecoveredText(root.resolveSavedDraftForChat(key), text)
+            root.chatDrafts = drafts
         }
         function onSelectedChatChanged() {
             var newGuid = backend.selectedChatGuid || ""
@@ -1597,6 +1856,12 @@ ApplicationWindow {
                         root.closeContactInfo()
                     }
                 }
+            }
+            // Leaving a chat mid-edit of a scheduled message: put the stashed draft back first,
+            // so the draft saved for that chat isn't the scheduled text. This comes before the
+            // reply and effect are cleared below, so the restored ones don't follow into the new chat.
+            if (root.editingScheduleId !== "" && root.lastDraftChatGuid !== newGuid) root.disarmSendLater()
+            if (!sameConv) {
                 root.cancelEditing()
                 root.replyTargetGuid = ""
                 root.replyTargetSender = ""
@@ -1636,9 +1901,13 @@ ApplicationWindow {
             }
             if (root.lastDraftChatGuid !== newGuid) {
                 root.lastDraftChatGuid = newGuid
+                // Send Later is armed per conversation
+                root.armedSendAtMs = 0
+                root.editingScheduleId = ""
+                root.stagePendingSharedContact(newGuid)
                 var savedDraft = root.resolveSavedDraftForChat(newGuid)
                 if (composerInput.text !== savedDraft) {
-                    composerInput.text = savedDraft
+                    root.setComposerTextQuietly(savedDraft)
                 }
                 if (sameConv && newGuid.length > 0 && (root.stagedAttachments.length > 0 || root.stagedAttachmentPath.length > 0) && root.isStagedAttachmentForChat(newGuid)) {
                     root.stagedAttachmentChatGuid = newGuid
@@ -1763,7 +2032,7 @@ ApplicationWindow {
             var isCurrentChat = activeGuid.length > 0 && (chatGuid === activeGuid || backend.isSameConversation(chatGuid, activeGuid))
             var canon = backend.resolveCanonicalChatGuid(chatGuid) || chatGuid
             if (isCurrentChat && root.editTargetGuid === "" && composerInput.text.trim().length === 0) {
-                composerInput.text = unsentCaption
+                root.setComposerTextQuietly(unsentCaption)
                 if (!firstRunOnboardingModal.visible) {
                     composerInput.forceActiveFocus()
                 }
@@ -1882,6 +2151,10 @@ ApplicationWindow {
         composerInput.text = full.slice(0, pos) + emojiChar + full.slice(pos)
         composerInput.cursorPosition = pos + emojiChar.length
         composerInput.forceActiveFocus()
+        // A picked emoji is a real edit, but focus was in the picker when the text changed,
+        // so the composer's own handler skipped it (repeat calls are throttled in the backend)
+        if (backend.selectedChatGuid.length > 0)
+            backend.notifyComposerTyping(backend.selectedChatGuid, composerInput.text.trim().length > 0)
     }
 
     function escapeHtml(text) {
@@ -2085,6 +2358,11 @@ ApplicationWindow {
         // Editing first: the staged attachment is hidden meanwhile and must survive
         if (root.editTargetGuid !== "") {
             root.cancelEditing()
+        } else if (root.pendingSharedContactPath !== "") {
+            root.pendingSharedContactPath = ""
+            root.showToast("✕ " + i18n.tr("Contact share cancelled"))
+        } else if (root.armedSendAtMs > 0) {
+            root.disarmSendLater()
         } else if ((root.stagedAttachments.length > 0 || root.stagedAttachmentPath !== "") && root.isStagedAttachmentForChat(backend.selectedChatGuid)) {
             root.clearStagedAttachment()
             root.showToast("✕ " + i18n.tr("Attachment cancelled"))
@@ -2237,9 +2515,28 @@ ApplicationWindow {
                         height: 30
                         radius: 7
                         implicitWidth: homeBrandRow.implicitWidth + 16
-                        color: !backend.connected ? Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.14) : "transparent"
+                        color: root.showServerConfigModal
+                               ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
+                               : (homeBrandMouse.containsMouse
+                                  ? theme.selection
+                                  : (!backend.connected ? Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.14) : "transparent"))
                         border.width: !backend.connected ? 1 : 0
                         border.color: theme.red
+                        Accessible.role: Accessible.Button
+                        Accessible.name: i18n.tr("Settings")
+                        ToolTip.visible: homeBrandMouse.containsMouse && !statusDotMouse.containsMouse
+                        ToolTip.text: i18n.tr("Settings (Ctrl+,)")
+                        ToolTip.delay: 400
+
+                        // The BluePill badge is the Settings button (replaces the old gear)
+                        MouseArea {
+                            id: homeBrandMouse
+                            objectName: "homeBrandMouse"
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.openServerConfigModal()
+                        }
 
                         RowLayout {
                             id: homeBrandRow
@@ -2266,6 +2563,7 @@ ApplicationWindow {
                                     width: 24
                                     height: 24
                                     hoverEnabled: true
+                                    acceptedButtons: Qt.NoButton  // clicks fall through to Settings
                                 }
                             }
                             Image {
@@ -2280,7 +2578,14 @@ ApplicationWindow {
                                 text: "BluePill"
                                 font.pixelSize: theme.fontSize + 2
                                 font.bold: true
-                                color: !backend.connected ? theme.red : theme.brightForeground
+                                color: !backend.connected ? theme.red : (root.showServerConfigModal ? theme.accent : theme.brightForeground)
+                            }
+                            Text {
+                                // Label lives in the tooltip; kept for tests/accessibility
+                                id: serverTopBtnText
+                                objectName: "serverTopBtnText"
+                                visible: false
+                                text: i18n.tr("Settings")
                             }
                         }
                     }
@@ -2384,126 +2689,6 @@ ApplicationWindow {
 
                 Item { Layout.fillWidth: true }
 
-                // Compact Filter Menu Button (macOS Messages-style)
-                RowLayout {
-                    spacing: 4
-
-                    // Active filter badge chip (only shown when filtered)
-                    Rectangle {
-                        id: activeFilterChip
-                        objectName: "activeFilterChip"
-                        visible: backend.filterMode !== "all"
-                        height: 26
-                        radius: 13
-                        implicitWidth: activeFilterRow.implicitWidth + 16
-                        color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
-                        border.width: 1
-                        border.color: theme.accent
-                        RowLayout {
-                            id: activeFilterRow
-                            anchors.centerIn: parent
-                            spacing: 5
-                            Text {
-                                text: backend.filterMode === "unread"
-                                      ? (i18n.tr("Unread") + (backend.totalUnread > 0 ? " (" + backend.totalUnread + ")" : ""))
-                                      : (backend.filterMode === "direct" ? i18n.tr("Direct")
-                                         : (backend.filterMode === "groups" ? i18n.tr("Groups") : i18n.tr("Muted")))
-                                font.pixelSize: theme.fontSize - 3
-                                font.bold: true
-                                color: theme.accent
-                            }
-                            Text {
-                                text: "✕"
-                                font.pixelSize: theme.fontSize - 4
-                                color: theme.accent
-                            }
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: backend.setFilterMode("all")
-                        }
-                    }
-
-                    Rectangle {
-                        id: topFilterMenuBtn
-                        objectName: "topFilterMenuBtn"
-                        width: 30
-                        height: 28
-                        radius: 7
-                        color: (filterMenuPopup.visible || topFilterMouse.containsMouse) ? theme.selection : "transparent"
-                        ToolTip.visible: topFilterMouse.containsMouse
-                        ToolTip.text: i18n.tr("Filter conversations")
-                        ToolTip.delay: 350
-
-                        Text {
-                            anchors.centerIn: parent
-                            text: "≡"
-                            font.pixelSize: theme.fontSize + 3
-                            color: (backend.filterMode !== "all" || filterMenuPopup.visible) ? theme.accent : theme.foreground
-                        }
-                        Rectangle {
-                            visible: backend.totalUnread > 0 && backend.filterMode === "all"
-                            width: 6
-                            height: 6
-                            radius: 3
-                            color: theme.accent
-                            anchors.top: parent.top
-                            anchors.right: parent.right
-                            anchors.topMargin: 4
-                            anchors.rightMargin: 4
-                        }
-                        MouseArea {
-                            id: topFilterMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                filterMenuPopup.visible = !filterMenuPopup.visible
-                                composerAppsMenu.visible = false
-                                effectMenuPopup.visible = false
-                                scheduleMenuPopup.visible = false
-                            }
-                        }
-                    }
-                }
-
-                // Sync conversations and contacts
-                Rectangle {
-                    id: topSyncBtn
-                    objectName: "topSyncBtn"
-                    width: 30
-                    height: 28
-                    radius: 7
-                    color: topSyncMouse.containsMouse ? theme.selection : "transparent"
-                    ToolTip.visible: topSyncMouse.containsMouse
-                    ToolTip.text: backend.syncingHistory ? i18n.tr("Syncing…") : i18n.tr("Sync conversations and contacts (Ctrl+R)")
-                    ToolTip.delay: 400
-                    Text {
-                        id: topSyncLbl
-                        anchors.centerIn: parent
-                        text: "↻"
-                        font.pixelSize: theme.fontSize + 2
-                        // Spins while history syncs
-                        RotationAnimation on rotation {
-                            running: backend.syncingHistory
-                            from: 0; to: 360; duration: 1000; loops: Animation.Infinite
-                            onRunningChanged: if (!running) topSyncLbl.rotation = 0
-                        }
-                        color: backend.syncingHistory ? theme.accent : theme.foreground
-                    }
-                    MouseArea {
-                        id: topSyncMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            backend.refreshAll()
-                            backend.syncContactsNow()
-                        }
-                    }
-                }
-
                 // Global Notifications Toggle Button
                 Rectangle {
                     width: 30
@@ -2514,10 +2699,24 @@ ApplicationWindow {
                     ToolTip.text: (backend.notificationsEnabled && !backend.omarchyDnd) ? i18n.tr("Mute notifications") : i18n.tr("Enable notifications")
                     ToolTip.delay: 350
 
-                    Text {
+                    // Material Design Icons "bell-outline" / "bell-off-outline" (Apache-2.0), drawn in the theme color
+                    Shape {
+                        id: topNotifIcon
+                        objectName: "topNotifIcon"
                         anchors.centerIn: parent
-                        text: (backend.notificationsEnabled && !backend.omarchyDnd) ? "🔔" : "🔕"
-                        font.pixelSize: theme.fontSize - 1
+                        width: 24
+                        height: 24
+                        scale: 0.78
+                        antialiasing: true
+                        ShapePath {
+                            strokeWidth: -1
+                            fillColor: theme.accent
+                            PathSvg {
+                                path: (backend.notificationsEnabled && !backend.omarchyDnd)
+                                      ? "M10 21h4c0 1.1-.9 2-2 2s-2-.9-2-2m11-2v1H3v-1l2-2v-6c0-3.1 2-5.8 5-6.7V4c0-1.1.9-2 2-2s2 .9 2 2v.3c3 .9 5 3.6 5 6.7v6l2 2m-4-8c0-2.8-2.2-5-5-5s-5 2.2-5 5v7h10v-7z"
+                                      : "M22.11 21.46 2.39 1.73 1.11 3l2.95 2.95C3.4 7.08 3 8.5 3 10v6l-2 2v1h15.17l2.15 2.15 1.27 1.27 1.27-1.27zM5 17v-7c0-.97.25-1.92.73-2.77L15.17 17H5zm5 2h4c0 1.1-.9 2-2 2s-2-.9-2-2m11-2.09V10c0-3.1-2-5.8-5-6.7V3c0-1.1-.9-2-2-2s-2 .9-2 2v.3c-.73.22-1.41.56-2.02.99L9.4 5.71C10.17 5.26 11.05 5 12 5c2.8 0 5 2.2 5 5v4.91z"
+                            }
+                        }
                     }
                     MouseArea {
                         id: topNotifMouse
@@ -2565,48 +2764,6 @@ ApplicationWindow {
                     }
                 }
 
-                // Settings Button (Ctrl+,)
-                Rectangle {
-                    id: topServerConfigBtn
-                    objectName: "topServerConfigBtn"
-                    height: 28
-                    radius: 7
-                    implicitWidth: 30
-                    color: root.showServerConfigModal ? theme.accent : (serverTopMouse.containsMouse ? theme.selection : "transparent")
-
-                    ToolTip.visible: serverTopMouse.containsMouse
-                    ToolTip.text: i18n.tr("Settings (Ctrl+,)")
-                    ToolTip.delay: 400
-
-                    RowLayout {
-                        id: serverTopLbl
-                        anchors.centerIn: parent
-                        spacing: 5
-                        Text {
-                            text: "⚙"
-                            font.pixelSize: theme.fontSize + 2
-                            color: root.showServerConfigModal ? theme.onAccent : (backend.needsSetup ? theme.accent : theme.foreground)
-                        }
-                        Text {
-                            // Icon only (the tooltip says "Settings"); kept for tests/accessibility
-                            id: serverTopBtnText
-                            objectName: "serverTopBtnText"
-                            visible: false
-                            text: i18n.tr("Settings")
-                            font.pixelSize: theme.fontSize - 2
-                            font.bold: true
-                            color: root.showServerConfigModal ? theme.onAccent : theme.foreground
-                        }
-                    }
-                    MouseArea {
-                        id: serverTopMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.openServerConfigModal()
-                    }
-                }
-
                 // Keyboard Shortcuts Button (Ctrl+K)
                 Rectangle {
                     height: 28
@@ -2621,8 +2778,8 @@ ApplicationWindow {
                     Text {
                         anchors.centerIn: parent
                         text: "⌨"
-                        font.pixelSize: theme.fontSize - 1
-                        color: root.showShortcutsModal ? theme.onAccent : theme.foreground
+                        font.pixelSize: theme.fontSize + 1
+                        color: root.showShortcutsModal ? theme.onAccent : theme.accent
                     }
                     MouseArea {
                         id: shortcutsTopMouse
@@ -2662,87 +2819,6 @@ ApplicationWindow {
                     anchors.fill: parent
                     spacing: 0
 
-                    // Search Bar (macOS Messages-style pill)
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 48
-                        color: "transparent"
-
-                        Rectangle {
-                            anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
-                            anchors.topMargin: 8
-                            anchors.bottomMargin: 8
-                            radius: 10
-                            color: theme.subtleSurface
-                            border.width: searchInput.activeFocus ? 1 : 0
-                            border.color: theme.accent
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 10
-                                anchors.rightMargin: 10
-                                spacing: 6
-
-                                Text {
-                                    text: "⌕"
-                                    font.pixelSize: theme.fontSize
-                                    color: theme.darkForeground
-                                }
-
-                                TextField {
-                                    id: searchInput
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    topPadding: 4
-                                    bottomPadding: 4
-                                    verticalAlignment: TextInput.AlignVCenter
-                                    placeholderText: i18n.tr("Search")
-                                    placeholderTextColor: theme.darkForeground
-                                    color: theme.brightForeground
-                                    font.pixelSize: theme.fontSize - 1
-                                    background: Item {}
-                                    onTextChanged: {
-                                        backend.setSearchQuery(text)
-                                        root.refreshSidebarContacts()
-                                    }
-                                    onAccepted: {
-                                        var win = root
-                                        if (backend.chats.length > 0) {
-                                            var topGuid = backend.chats[0].guid
-                                            searchInput.text = ""
-                                            backend.setSearchQuery("")
-                                            backend.selectChat(topGuid)
-                                            if (win) win.focusAndScrollChat()
-                                        } else if (win && win.sidebarContactMatches.length > 0) {
-                                            var c = win.sidebarContactMatches[0]
-                                            searchInput.text = ""
-                                            backend.setSearchQuery("")
-                                            backend.startNewChat(c.address, "")
-                                            if (win) win.focusAndScrollChat()
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    visible: searchInput.text.length > 0
-                                    text: "✕"
-                                    font.pixelSize: theme.fontSize - 2
-                                    color: theme.darkForeground
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            searchInput.text = ""
-                                            backend.setSearchQuery("")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     // Compact iCloud Hub Quick Strip (Notes, Calendar, Photos)
                     Rectangle {
                         id: icloudHubBar
@@ -2752,7 +2828,7 @@ ApplicationWindow {
                         Layout.preferredHeight: 26
                         Layout.leftMargin: 10
                         Layout.rightMargin: 10
-                        Layout.bottomMargin: 4
+                        Layout.topMargin: 10
                         color: "transparent"
 
                         RowLayout {
@@ -2949,6 +3025,180 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+
+                    // Search Bar (macOS Messages-style pill) with the conversation filter on its left
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: false
+                        Layout.preferredHeight: 48
+                        Layout.maximumHeight: 48
+                        Layout.leftMargin: 6
+                        spacing: 0
+
+                        // Conversation filter menu, beside the list it filters (macOS Messages-style)
+                        RowLayout {
+                            spacing: 4
+
+                            Rectangle {
+                                id: topFilterMenuBtn
+                                objectName: "topFilterMenuBtn"
+                                width: 30
+                                height: 28
+                                radius: 7
+                                color: (filterMenuPopup.visible || topFilterMouse.containsMouse) ? theme.selection : "transparent"
+                                ToolTip.visible: topFilterMouse.containsMouse
+                                ToolTip.text: i18n.tr("Filter conversations")
+                                ToolTip.delay: 350
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "≡"
+                                    font.pixelSize: theme.fontSize + 3
+                                    color: theme.accent
+                                }
+                                Rectangle {
+                                    visible: backend.totalUnread > 0 && backend.filterMode === "all"
+                                    width: 6
+                                    height: 6
+                                    radius: 3
+                                    color: theme.accent
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.topMargin: 4
+                                    anchors.rightMargin: 4
+                                }
+                                MouseArea {
+                                    id: topFilterMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        filterMenuPopup.visible = !filterMenuPopup.visible
+                                        composerAppsMenu.visible = false
+                                        effectMenuPopup.visible = false
+                                        scheduleMenuPopup.visible = false
+                                    }
+                                }
+                            }
+
+                            // Active filter badge chip (only shown when filtered)
+                            Rectangle {
+                                id: activeFilterChip
+                                objectName: "activeFilterChip"
+                                visible: backend.filterMode !== "all"
+                                height: 26
+                                radius: 13
+                                implicitWidth: activeFilterRow.implicitWidth + 16
+                                color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18)
+                                border.width: 1
+                                border.color: theme.accent
+                                RowLayout {
+                                    id: activeFilterRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    Text {
+                                        text: backend.filterMode === "unread"
+                                              ? (i18n.tr("Unread") + (backend.totalUnread > 0 ? " (" + backend.totalUnread + ")" : ""))
+                                              : (backend.filterMode === "direct" ? i18n.tr("Direct")
+                                                 : (backend.filterMode === "groups" ? i18n.tr("Groups") : i18n.tr("Muted")))
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: theme.accent
+                                    }
+                                    Text {
+                                        text: "✕"
+                                        font.pixelSize: theme.fontSize - 4
+                                        color: theme.accent
+                                    }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.setFilterMode("all")
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            color: "transparent"
+
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.leftMargin: 4
+                            anchors.rightMargin: 10
+                            anchors.topMargin: 8
+                            anchors.bottomMargin: 8
+                            radius: 10
+                            color: theme.subtleSurface
+                            border.width: searchInput.activeFocus ? 1 : 0
+                            border.color: theme.accent
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                spacing: 6
+
+                                Text {
+                                    text: "⌕"
+                                    font.pixelSize: theme.fontSize
+                                    color: theme.darkForeground
+                                }
+
+                                TextField {
+                                    id: searchInput
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    topPadding: 4
+                                    bottomPadding: 4
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    placeholderText: i18n.tr("Search")
+                                    placeholderTextColor: theme.darkForeground
+                                    color: theme.brightForeground
+                                    font.pixelSize: theme.fontSize - 1
+                                    background: Item {}
+                                    onTextChanged: {
+                                        backend.setSearchQuery(text)
+                                        root.refreshSidebarContacts()
+                                    }
+                                    onAccepted: {
+                                        var win = root
+                                        if (backend.chats.length > 0) {
+                                            var topGuid = backend.chats[0].guid
+                                            searchInput.text = ""
+                                            backend.setSearchQuery("")
+                                            backend.selectChat(topGuid)
+                                            if (win) win.focusAndScrollChat()
+                                        } else if (win && win.sidebarContactMatches.length > 0) {
+                                            var c = win.sidebarContactMatches[0]
+                                            searchInput.text = ""
+                                            backend.setSearchQuery("")
+                                            backend.startNewChat(c.address, "")
+                                            if (win) win.focusAndScrollChat()
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    visible: searchInput.text.length > 0
+                                    text: "✕"
+                                    font.pixelSize: theme.fontSize - 2
+                                    color: theme.darkForeground
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            searchInput.text = ""
+                                            backend.setSearchQuery("")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     }
 
                     // Pinned Conversations Grid (macOS Messages-style 3-column grid, up to 15 pins)
@@ -3183,29 +3433,14 @@ ApplicationWindow {
                                             elide: Text.ElideRight
                                         }
 
-                                        Rectangle {
-                                            id: chatServiceSymbolBadge
-                                            objectName: "chatServiceSymbolBadge"
-                                            readonly property bool isGreenSrv: modelData.service === "SMS" || modelData.service === "RCS"
-                                            height: 16
-                                            width: isGreenSrv ? 24 : 26
-                                            radius: 8
-                                            visible: Boolean(modelData.service)
-                                            color: isGreenSrv ? "#1f4d36" : "#1e3a6e"
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: parent.isGreenSrv ? "💬" : "•••"
-                                                font.pixelSize: parent.isGreenSrv ? (theme.fontSize - 5) : (theme.fontSize - 3)
-                                                font.bold: true
-                                                font.letterSpacing: parent.isGreenSrv ? 0 : 1
-                                                color: parent.isGreenSrv ? theme.green : theme.blue
-                                            }
-                                            ToolTip.visible: chatSrvHover.hovered
-                                            ToolTip.text: modelData.service || ""
-                                            ToolTip.delay: 350
-                                            HoverHandler {
-                                                id: chatSrvHover
-                                            }
+                                        // Typing bubble: only while the other side is actually typing.
+                                        // (Bubble colors already say iMessage vs SMS/RCS, so no service badge.)
+                                        TypingIndicator {
+                                            objectName: "rowTypingIndicator"
+                                            visible: (void(backend.typingChatGuids), backend.isChatTyping(modelData.guid))
+                                            bubbleColor: theme.subtleSurface
+                                            dotColor: theme.darkForeground
+                                            dotSize: 5
                                         }
 
                                         Text {
@@ -3237,15 +3472,12 @@ ApplicationWindow {
                                             objectName: "rowPinChatBtn"
                                             readonly property bool chatIsPinned: (void(backend.pinnedChats), Boolean(modelData.pinned) || backend.isChatPinned(modelData.guid))
                                             visible: chatHover.containsMouse || rowPinMouse.containsMouse || rowReadMouse.containsMouse || rowMuteMouse.containsMouse || rowDeleteMouse.containsMouse
-                                            width: 22
-                                            height: 20
-                                            radius: 5
+                                            width: 24
+                                            height: 22
+                                            radius: 6
                                             z: 3
-                                            color: rowPinMouse.containsMouse
-                                                   ? theme.accent
-                                                   : (chatIsPinned ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.22) : theme.background)
-                                            border.width: 1
-                                            border.color: (rowPinMouse.containsMouse || chatIsPinned) ? theme.accent : theme.muted
+                                            color: rowPinMouse.containsMouse ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.20) : "transparent"
+                                            border.width: 0
                                             ToolTip.visible: rowPinMouse.containsMouse
                                             ToolTip.text: chatIsPinned ? i18n.tr("Unpin conversation") : i18n.tr("Pin conversation")
                                             ToolTip.delay: 400
@@ -3253,6 +3485,8 @@ ApplicationWindow {
                                                 anchors.centerIn: parent
                                                 text: "📌"
                                                 font.pixelSize: theme.fontSize - 3
+                                                // Full strength when pinned, dimmed when it would pin
+                                                opacity: (rowPinChatBtn.chatIsPinned || rowPinMouse.containsMouse) ? 1.0 : 0.55
                                             }
                                             MouseArea {
                                                 id: rowPinMouse
@@ -3268,13 +3502,12 @@ ApplicationWindow {
                                             id: rowReadToggleBtn
                                             objectName: "rowReadToggleBtn"
                                             visible: chatHover.containsMouse || rowPinMouse.containsMouse || rowReadMouse.containsMouse || rowMuteMouse.containsMouse || rowDeleteMouse.containsMouse
-                                            width: 22
-                                            height: 20
-                                            radius: 5
+                                            width: 24
+                                            height: 22
+                                            radius: 6
                                             z: 3
-                                            color: rowReadMouse.containsMouse ? theme.accent : theme.background
-                                            border.width: 1
-                                            border.color: theme.muted
+                                            color: rowReadMouse.containsMouse ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.20) : "transparent"
+                                            border.width: 0
                                             ToolTip.visible: rowReadMouse.containsMouse
                                             ToolTip.text: modelData.unreadCount > 0 ? i18n.tr("Mark as read") : i18n.tr("Mark as unread")
                                             ToolTip.delay: 400
@@ -3282,7 +3515,7 @@ ApplicationWindow {
                                                 anchors.centerIn: parent
                                                 text: modelData.unreadCount > 0 ? "✓" : "●"
                                                 font.pixelSize: theme.fontSize - 3
-                                                color: rowReadMouse.containsMouse ? theme.onAccent : theme.foreground
+                                                color: theme.accent
                                             }
                                             MouseArea {
                                                 id: rowReadMouse
@@ -3298,13 +3531,12 @@ ApplicationWindow {
                                             id: rowMuteChatBtn
                                             objectName: "rowMuteChatBtn"
                                             visible: chatHover.containsMouse || rowPinMouse.containsMouse || rowReadMouse.containsMouse || rowMuteMouse.containsMouse || rowDeleteMouse.containsMouse
-                                            width: 22
-                                            height: 20
-                                            radius: 5
+                                            width: 24
+                                            height: 22
+                                            radius: 6
                                             z: 3
-                                            color: rowMuteMouse.containsMouse ? theme.accent : theme.background
-                                            border.width: 1
-                                            border.color: theme.muted
+                                            color: rowMuteMouse.containsMouse ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.20) : "transparent"
+                                            border.width: 0
                                             ToolTip.visible: rowMuteMouse.containsMouse
                                             ToolTip.text: (modelData.isMuted || modelData.muted) ? i18n.tr("Unmute conversation") : i18n.tr("Silence notifications")
                                             ToolTip.delay: 400
@@ -3327,13 +3559,12 @@ ApplicationWindow {
                                             id: rowDeleteChatBtn
                                             objectName: "rowDeleteChatBtn"
                                             visible: chatHover.containsMouse || rowPinMouse.containsMouse || rowReadMouse.containsMouse || rowMuteMouse.containsMouse || rowDeleteMouse.containsMouse
-                                            width: 22
-                                            height: 20
-                                            radius: 5
+                                            width: 24
+                                            height: 22
+                                            radius: 6
                                             z: 3
-                                            color: rowDeleteMouse.containsMouse ? (theme.isDark ? "#3b1d26" : "#fee2e2") : theme.background
-                                            border.width: 1
-                                            border.color: rowDeleteMouse.containsMouse ? theme.red : theme.muted
+                                            color: rowDeleteMouse.containsMouse ? (theme.isDark ? "#3b1d26" : "#fee2e2") : "transparent"
+                                            border.width: 0
                                             ToolTip.visible: rowDeleteMouse.containsMouse
                                             ToolTip.text: i18n.tr("Delete conversation")
                                             ToolTip.delay: 400
@@ -3341,7 +3572,7 @@ ApplicationWindow {
                                                 anchors.centerIn: parent
                                                 text: "󰆴"
                                                 font.pixelSize: theme.fontSize - 3
-                                                color: rowDeleteMouse.containsMouse ? theme.red : theme.foreground
+                                                color: rowDeleteMouse.containsMouse ? theme.red : theme.accent
                                             }
                                             MouseArea {
                                                 id: rowDeleteMouse
@@ -3900,7 +4131,7 @@ ApplicationWindow {
                     readonly property bool compactActionButtons: activeChatHeader.width > 0 && activeChatHeader.width < 560
                     readonly property bool ultraCompactActionButtons: activeChatHeader.width > 0 && activeChatHeader.width < 500
                     readonly property int actionBtnPad: compactActionButtons ? 14 : 20
-                    readonly property real naturalIdentityWidth: 16 + 44 + 12 + Math.max(contactTitleText.implicitWidth + 8 + hdrSrvPill.implicitWidth, contactSubtitleText.visible ? contactSubtitleText.implicitWidth : 0) + 16
+                    readonly property real naturalIdentityWidth: 16 + 44 + 12 + Math.max(contactTitleText.implicitWidth, contactSubtitleText.visible ? contactSubtitleText.implicitWidth : 0) + 16
                     readonly property real naturalActionsWidth: headerActionsRow.implicitWidth
                     // One row: the actions moved to hover menus, the top bar and the
                     // timeline's floating arrows, so nothing needs a second row.
@@ -3966,31 +4197,7 @@ ApplicationWindow {
                                         font.bold: true
                                         color: theme.brightForeground
                                         elide: Text.ElideRight
-                                        Layout.maximumWidth: Math.max(80, contactIdentityCard.width - 44 - 12 - hdrSrvPill.implicitWidth - 32)
-                                    }
-                                    Rectangle {
-                                        id: hdrSrvPill
-                                        objectName: "chatHeaderServiceSymbolBadge"
-                                        height: 18
-                                        width: root.selectedChatIsGreen ? 26 : 28
-                                        radius: 9
-                                        visible: backend.selectedChatService.length > 0
-                                        color: root.selectedChatIsGreen ? "#1f4d36" : "#1e3a6e"
-                                        Text {
-                                            id: hdrSrv
-                                            anchors.centerIn: parent
-                                            text: root.selectedChatIsGreen ? "💬" : "•••"
-                                            font.pixelSize: root.selectedChatIsGreen ? (theme.fontSize - 4) : (theme.fontSize - 2)
-                                            font.bold: true
-                                            font.letterSpacing: root.selectedChatIsGreen ? 0 : 1
-                                            color: root.selectedChatIsGreen ? theme.green : theme.blue
-                                        }
-                                        ToolTip.visible: hdrSrvHover.hovered
-                                        ToolTip.text: backend.selectedChatService
-                                        ToolTip.delay: 350
-                                        HoverHandler {
-                                            id: hdrSrvHover
-                                        }
+                                        Layout.maximumWidth: Math.max(80, contactIdentityCard.width - 44 - 12 - 32)
                                     }
                                 }
 
@@ -4501,6 +4708,122 @@ ApplicationWindow {
                         }
                     }
 
+                    // The other person is typing: iMessage-style bubble under the last message
+                    readonly property bool remoteTyping: (void(backend.typingChatGuids), backend.isChatTyping(backend.selectedChatGuid))
+                    onRemoteTypingChanged: if (remoteTyping && stickToBottom) Qt.callLater(scrollToBottom)
+                    // Send Later messages waiting to go: dotted outline, when they'll send, Edit / Cancel
+                    readonly property var pendingScheduled: (void(backend.scheduledMessages), backend.scheduledMessagesForChat(backend.selectedChatGuid))
+                    onPendingScheduledChanged: if (stickToBottom) Qt.callLater(scrollToBottom)
+                    footer: Column {
+                        width: messageListView.width
+                        spacing: 0
+
+                        Repeater {
+                            model: messageListView.pendingScheduled
+                            Item {
+                                id: schedRow
+                                objectName: "scheduledMessageBubble"
+                                required property var modelData
+                                width: messageListView.width
+                                height: schedBubble.height + schedMeta.implicitHeight + 14
+
+                                Rectangle {
+                                    id: schedBubble
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 16
+                                    anchors.top: parent.top
+                                    anchors.topMargin: 6
+                                    width: Math.min(schedText.implicitWidth + 28, messageListView.width * 0.68)
+                                    height: schedText.implicitHeight + 16
+                                    radius: 18
+                                    color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.10)
+
+                                    DashedOutline {
+                                        anchors.fill: parent
+                                        radius: parent.radius
+                                        color: theme.accent
+                                    }
+                                    Text {
+                                        id: schedText
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 14
+                                        anchors.rightMargin: 14
+                                        text: schedRow.modelData.text
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: theme.fontSize
+                                        color: theme.brightForeground
+                                    }
+                                }
+
+                                Row {
+                                    id: schedMeta
+                                    anchors.right: schedBubble.right
+                                    anchors.top: schedBubble.bottom
+                                    anchors.topMargin: 3
+                                    spacing: 10
+                                    Text {
+                                        text: "🕒 " + root.relativeSendLabel(schedRow.modelData.sendAtMs)
+                                        font.pixelSize: theme.fontSize - 3
+                                        color: theme.darkForeground
+                                    }
+                                    Text {
+                                        objectName: "scheduledEditBtn"
+                                        text: i18n.tr("Edit")
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: schedEditMouse.containsMouse ? theme.brightForeground : theme.accent
+                                        MouseArea {
+                                            id: schedEditMouse
+                                            anchors.fill: parent
+                                            anchors.margins: -3
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.editScheduledMessage(schedRow.modelData)
+                                        }
+                                    }
+                                    Text {
+                                        objectName: "scheduledCancelBtn"
+                                        text: i18n.tr("Cancel")
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: schedCancelMouse.containsMouse ? theme.brightForeground : theme.red
+                                        MouseArea {
+                                            id: schedCancelMouse
+                                            anchors.fill: parent
+                                            anchors.margins: -3
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (root.editingScheduleId === schedRow.modelData.id) root.disarmSendLater()
+                                                backend.cancelScheduledMessage(schedRow.modelData.id)
+                                                root.showToast(i18n.tr("Scheduled message cancelled"))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Item {
+                            width: messageListView.width
+                            height: messageListView.remoteTyping ? 44 : 0
+                            visible: messageListView.remoteTyping
+                            TypingIndicator {
+                                id: timelineTypingIndicator
+                                objectName: "timelineTypingIndicator"
+                                anchors.left: parent.left
+                                anchors.leftMargin: 16
+                                anchors.verticalCenter: parent.verticalCenter
+                                bubbleColor: theme.incomingBubble
+                                dotColor: theme.darkForeground
+                                dotSize: 8
+                            }
+                        }
+                    }
+
                     header: Item {
                         width: messageListView.width
                         height: (backend.hasOlderMessages || backend.loadingOlderMessages) ? 44 : 0
@@ -4582,11 +4905,11 @@ ApplicationWindow {
                         readonly property bool shown: needed && (messageListView.pointerActive || scrollToTopArrowMouse.containsMouse) && root.activeActionMessageGuid === ""
                         visible: needed && opacity > 0
                         enabled: shown
-                        opacity: !shown ? 0 : (scrollToTopArrowMouse.containsMouse ? 0.95 : 0.45)
+                        opacity: !shown ? 0 : (scrollToTopArrowMouse.containsMouse ? 0.75 : 0.28)
                         Behavior on opacity { NumberAnimation { duration: 200 } }
-                        color: scrollToTopArrowMouse.containsMouse ? theme.accent : theme.lighterBackground
+                        color: scrollToTopArrowMouse.containsMouse ? theme.accent : Qt.rgba(theme.lighterBackground.r, theme.lighterBackground.g, theme.lighterBackground.b, 0.6)
                         border.width: 1
-                        border.color: theme.accent
+                        border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.5)
                         ToolTip.visible: scrollToTopArrowMouse.containsMouse
                         ToolTip.text: i18n.tr("Top (Ctrl+Home)")
                         ToolTip.delay: 400
@@ -4625,11 +4948,11 @@ ApplicationWindow {
                         readonly property bool shown: needed && (messageListView.pointerActive || scrollToBottomArrowMouse.containsMouse) && root.activeActionMessageGuid === ""
                         visible: needed && opacity > 0
                         enabled: shown
-                        opacity: !shown ? 0 : (scrollToBottomArrowMouse.containsMouse ? 0.95 : 0.45)
+                        opacity: !shown ? 0 : (scrollToBottomArrowMouse.containsMouse ? 0.75 : 0.28)
                         Behavior on opacity { NumberAnimation { duration: 200 } }
-                        color: scrollToBottomArrowMouse.containsMouse ? theme.accent : theme.lighterBackground
+                        color: scrollToBottomArrowMouse.containsMouse ? theme.accent : Qt.rgba(theme.lighterBackground.r, theme.lighterBackground.g, theme.lighterBackground.b, 0.6)
                         border.width: 1
-                        border.color: theme.accent
+                        border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.5)
                         ToolTip.visible: scrollToBottomArrowMouse.containsMouse
                         ToolTip.text: i18n.tr("Newest messages (Ctrl+End)")
                         ToolTip.delay: 400
@@ -4802,8 +5125,7 @@ ApplicationWindow {
                         readonly property bool hasCaptionText: {
                             var t = modelData.text || ""
                             if (t.length === 0) return false
-                            if (modelData.hasImageAttachment && (t === "📷 Photo" || /^📷 \d+ Photos$/.test(t))) return false
-                            if (hasVideoAttachment && (t === "🎬 Video" || t === "🎥 Video" || /^🎬 \d+ Videos$/.test(t))) return false
+                            if (root.isAttachmentPlaceholderText(modelData)) return false
                             return true
                         }
                         readonly property bool hasNonImageContent: Boolean(modelData.hasFileAttachment || liveHasPreview || hasMediaEmbed || isInvisibleInkMsg
@@ -5997,12 +6319,7 @@ ApplicationWindow {
                                                         // Label & Duration
                                                         RowLayout {
                                                             Layout.fillWidth: true
-                                                            Text {
-                                                                text: "🎙 Voice Memo"
-                                                                font.pixelSize: theme.fontSize - 3
-                                                                font.bold: true
-                                                                color: msgDelegate.isFromMe ? Qt.rgba(255, 255, 255, 0.9) : theme.brightForeground
-                                                            }
+                                                            // No "Voice Memo" label: the play button and waveform say it
                                                             Item { Layout.fillWidth: true }
                                                             Text {
                                                                 text: backend.playingAudioGuid === modelData.guid
@@ -6380,7 +6697,7 @@ ApplicationWindow {
                                         // Message Text Container (Handles Sizing, Selection & Invisible Ink)
                                         Item {
                                             id: textContainer
-                                            visible: (modelData.text || "").length > 0 && !(modelData.hasImageAttachment && (modelData.text === "📷 Photo" || /^📷 \d+ Photos$/.test(modelData.text)))
+                                            visible: (modelData.text || "").length > 0 && !root.isAttachmentPlaceholderText(modelData)
                                             width: Math.max(Math.min(msgText.implicitWidth, bubbleContent.maxTextW), (msgDelegate.isInvisibleInkMsg && !msgDelegate.invisibleInkRevealed) ? Math.min(220, bubbleContent.maxTextW) : 0)
                                             height: Math.max(msgText.implicitHeight, (msgDelegate.isInvisibleInkMsg && !msgDelegate.invisibleInkRevealed) ? 34 : 0)
 
@@ -6950,6 +7267,63 @@ ApplicationWindow {
 
                 }
 
+                // Armed Send Later bar above the composer (the composer gets a dotted outline too)
+                Rectangle {
+                    id: scheduledSendBar
+                    objectName: "scheduledSendBar"
+                    visible: backend.selectedChatGuid.length > 0 && root.armedSendAtMs > 0 && root.editTargetGuid === ""
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    color: theme.darkBackground
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        spacing: 8
+
+                        Text {
+                            objectName: "scheduledSendLabel"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            text: "🕒 " + (root.editingScheduleId !== "" ? i18n.tr("Editing scheduled message") + " · " : "")
+                                  + root.relativeSendLabel(root.armedSendAtMs)
+                            font.pixelSize: theme.fontSize - 2
+                            color: theme.accent
+                        }
+                        Text {
+                            text: i18n.tr("Change")
+                            font.pixelSize: theme.fontSize - 2
+                            color: changeSchedMouse.containsMouse ? theme.brightForeground : theme.foreground
+                            MouseArea {
+                                id: changeSchedMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: { effectMenuPopup.visible = false; scheduleMenuPopup.visible = true }
+                            }
+                        }
+                        Text {
+                            objectName: "scheduledSendCancel"
+                            text: "✕"
+                            font.pixelSize: theme.fontSize - 1
+                            color: cancelSchedMouse.containsMouse ? theme.red : theme.darkForeground
+                            MouseArea {
+                                id: cancelSchedMouse
+                                anchors.fill: parent
+                                anchors.margins: -4
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.disarmSendLater()
+                            }
+                            ToolTip.visible: cancelSchedMouse.containsMouse
+                            ToolTip.text: i18n.tr("Send normally instead")
+                            ToolTip.delay: 400
+                        }
+                    }
+                }
+
                 // Armed Send with Effect Pill Bar above Composer
                 Rectangle {
                     id: pendingEffectBar
@@ -7212,6 +7586,7 @@ ApplicationWindow {
 
                                 TextField {
                                     id: emojiSearchField
+                                    objectName: "emojiSearchField"
                                     anchors.fill: parent
                                     anchors.leftMargin: 8
                                     topPadding: 4
@@ -7903,7 +8278,7 @@ ApplicationWindow {
                         anchors.bottomMargin: 8
                         spacing: 8
 
-                        // Unified "+" Apps / Actions Button (Effects, Send Later, iCloud Photos, Paste Image)
+                        // Unified "+" Apps / Actions Button (Files, Send Later, Photos)
                         Rectangle {
                             id: composerPlusBtn
                             objectName: "composerPlusBtn"
@@ -7935,7 +8310,7 @@ ApplicationWindow {
                             }
 
                             ToolTip.visible: plusBtnMouse.containsMouse
-                            ToolTip.text: i18n.tr("More actions (Effects, Send Later, Photos)")
+                            ToolTip.text: i18n.tr("Files, Send Later, Photos")
                             ToolTip.delay: 350
                         }
 
@@ -7949,8 +8324,16 @@ ApplicationWindow {
                             Layout.preferredHeight: Math.min(138, Math.max(38, Math.ceil(composerInput.contentHeight) + composerInput.topPadding + composerInput.bottomPadding))
                             radius: 19
                             color: theme.background
-                            border.width: 1
+                            border.width: root.armedSendAtMs > 0 ? 0 : 1
                             border.color: composerInput.activeFocus ? theme.accent : theme.subtleBorder
+
+                            DashedOutline {
+                                objectName: "composerScheduledOutline"
+                                anchors.fill: parent
+                                visible: root.armedSendAtMs > 0
+                                radius: parent.radius
+                                color: theme.accent
+                            }
 
                             TextArea {
                                 id: composerInput
@@ -7980,6 +8363,10 @@ ApplicationWindow {
                                     if (root.hasSpellChecker) {
                                         spellChecker.requestAssist(composerInput.text)
                                     }
+                                    // Let the other side see our typing bubble (only for real keystrokes,
+                                    // not drafts restored when switching chats)
+                                    if (activeFocus && !root.quietComposerChange && backend.selectedChatGuid.length > 0)
+                                        backend.notifyComposerTyping(backend.selectedChatGuid, text.trim().length > 0)
                                 }
                                 onCursorPositionChanged: root.updateEmojiAutocomplete()
 
@@ -8206,7 +8593,8 @@ ApplicationWindow {
                             }
                         }
 
-                        // Circular Action Button: Voice Memo (🎙) when empty, Send (↑) when ready (right-click for effects)
+                        // Circular Action Button: Voice Memo (waveform) when empty, Send (↑) when ready.
+                        // Hold Send for 2 s (it jiggles and swells, then pops) or right-click it for effects.
                         Rectangle {
                             id: composerPrimaryActionBtn
                             objectName: "composerPrimaryActionBtn"
@@ -8223,16 +8611,109 @@ ApplicationWindow {
                             border.width: (!backend.recordingVoice && canSendNow && root.selectedChatIsGreen) ? 1 : 0
                             border.color: "#268C48"
 
+                            readonly property bool canOpenEffects: canSendNow && !backend.recordingVoice && root.editTargetGuid === ""
+                            property real holdProgress: 0
+                            property real jigglePhase: 0
+                            z: holdProgress > 0 ? 5 : 0
+                            scale: 1 + holdProgress * 0.32
+                            rotation: Math.sin(jigglePhase) * Math.min(1, holdProgress) * 11
+                            transformOrigin: Item.Center
+
+                            function startHold() {
+                                popAnim.stop()
+                                holdProgress = 0
+                                jigglePhase = 0
+                                holdGrowAnim.restart()
+                                jiggleTimer.start()
+                            }
+                            function cancelHold() {
+                                holdGrowAnim.stop()
+                                jiggleTimer.stop()
+                                jigglePhase = 0
+                                if (!popAnim.running) settleAnim.restart()
+                            }
+                            function popEffects() {
+                                holdGrowAnim.stop()
+                                jiggleTimer.stop()
+                                jigglePhase = 0
+                                popAnim.restart()
+                                backend.playPopSound()
+                                composerAppsMenu.visible = false
+                                scheduleMenuPopup.visible = false
+                                effectMenuPopup.visible = true
+                            }
+
+                            NumberAnimation {
+                                id: holdGrowAnim
+                                target: composerPrimaryActionBtn
+                                property: "holdProgress"
+                                from: 0
+                                to: 1
+                                duration: 2000
+                                easing.type: Easing.InQuad
+                            }
+                            NumberAnimation {
+                                id: settleAnim
+                                target: composerPrimaryActionBtn
+                                property: "holdProgress"
+                                to: 0
+                                duration: 160
+                                easing.type: Easing.OutCubic
+                            }
+                            // The "pop": a quick swell past full size, then a springy settle
+                            SequentialAnimation {
+                                id: popAnim
+                                NumberAnimation { target: composerPrimaryActionBtn; property: "holdProgress"; to: 1.35; duration: 70; easing.type: Easing.OutQuad }
+                                NumberAnimation { target: composerPrimaryActionBtn; property: "holdProgress"; to: 0; duration: 260; easing.type: Easing.OutBack; easing.overshoot: 2.2 }
+                            }
+                            Timer {
+                                id: jiggleTimer
+                                interval: 16
+                                repeat: true
+                                // Wobble speeds up as the hold nears the pop
+                                onTriggered: composerPrimaryActionBtn.jigglePhase += 0.55 + composerPrimaryActionBtn.holdProgress * 0.6
+                            }
+
+                            // Voice memo: Apple-style waveform bars
+                            Row {
+                                objectName: "composerWaveformIcon"
+                                anchors.centerIn: parent
+                                spacing: 2
+                                visible: !backend.recordingVoice && !parent.canSendNow
+                                Repeater {
+                                    model: [6, 12, 17, 11, 7]
+                                    Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 2.5
+                                        height: modelData
+                                        radius: 1.25
+                                        color: composerActionMouse.containsMouse ? theme.accent : theme.foreground
+                                    }
+                                }
+                            }
+
                             Text {
                                 anchors.centerIn: parent
-                                text: backend.recordingVoice
-                                      ? "⏹"
-                                      : (parent.canSendNow
-                                         ? (root.editTargetGuid !== "" ? "✓" : "↑")
-                                         : "🎙")
-                                font.pixelSize: parent.canSendNow ? (theme.fontSize + 3) : (theme.fontSize + 1)
-                                font.bold: parent.canSendNow
-                                color: (backend.recordingVoice || parent.canSendNow) ? "#ffffff" : theme.foreground
+                                visible: backend.recordingVoice
+                                text: "⏹"
+                                font.pixelSize: theme.fontSize + 1
+                                color: "#ffffff"
+                            }
+                            // Same icon as the photo viewer's ↑ (IconButton "primary"), at the same proportion
+                            Shape {
+                                objectName: "composerSendGlyph"
+                                anchors.centerIn: parent
+                                visible: !backend.recordingVoice && parent.canSendNow
+                                width: 24
+                                height: 24
+                                scale: 19 / 24
+                                antialiasing: true
+                                ShapePath {
+                                    strokeWidth: 0
+                                    strokeColor: "transparent"
+                                    fillColor: root.selectedChatIsGreen ? "#ffffff" : theme.onAccent
+                                    PathSvg { path: root.editTargetGuid !== "" ? root.icons.check : root.icons.arrowUp }
+                                }
                             }
 
                             MouseArea {
@@ -8241,12 +8722,25 @@ ApplicationWindow {
                                 hoverEnabled: true
                                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                                 cursorShape: Qt.PointingHandCursor
+                                pressAndHoldInterval: 2000
+                                onPressed: function(mouse) {
+                                    if (mouse.button === Qt.LeftButton && parent.canOpenEffects) parent.startHold()
+                                }
+                                onReleased: parent.cancelHold()
+                                onCanceled: parent.cancelHold()
+                                onPressAndHold: function(mouse) {
+                                    // Only a held Send opens effects; otherwise let the click through
+                                    if (mouse.button !== Qt.LeftButton || !parent.canOpenEffects) {
+                                        mouse.accepted = false
+                                        return
+                                    }
+                                    parent.popEffects()
+                                }
                                 onClicked: function(mouse) {
                                     if (mouse.button === Qt.RightButton) {
-                                        if (!backend.recordingVoice && root.editTargetGuid === "") {
-                                            composerAppsMenu.visible = false
-                                            scheduleMenuPopup.visible = false
-                                            effectMenuPopup.visible = !effectMenuPopup.visible
+                                        if (parent.canOpenEffects) {
+                                            if (effectMenuPopup.visible) effectMenuPopup.visible = false
+                                            else parent.popEffects()
                                         }
                                         return
                                     }
@@ -8260,11 +8754,12 @@ ApplicationWindow {
                                 }
                             }
 
-                            ToolTip.visible: composerActionMouse.containsMouse
+                            ToolTip.visible: composerActionMouse.containsMouse && !composerActionMouse.pressed && !effectMenuPopup.visible
                             ToolTip.text: backend.recordingVoice
                                           ? i18n.tr("Stop & Preview Voice Memo")
-                                          : (parent.canSendNow
-                                             ? (root.editTargetGuid !== "" ? i18n.tr("Save edit") : i18n.tr("Send (right-click for effects)"))
+                                          : (canSendNow
+                                             ? (root.editTargetGuid !== "" ? i18n.tr("Save edit")
+                                                : (root.armedSendAtMs > 0 ? i18n.tr("Schedule") : i18n.tr("Send (hold or right-click for effects)")))
                                              : i18n.tr("Record Voice Memo"))
                             ToolTip.delay: 350
                         }
@@ -8477,14 +8972,13 @@ ApplicationWindow {
                     }
                 }
 
-                ThemedButton {
+                IconButton {
                     id: noteDetailFullScreenBtn
                     objectName: "noteDetailFullScreenBtn"
-                    Layout.preferredWidth: implicitWidth
-                    Layout.minimumWidth: implicitWidth
                     Layout.alignment: Qt.AlignVCenter
                     active: noteDetailWindow.isFullScreen
-                    text: noteDetailWindow.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen"))
+                    iconPath: noteDetailWindow.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: noteDetailWindow.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: noteDetailWindow.isFullScreen = !noteDetailWindow.isFullScreen
                 }
             }
@@ -8812,17 +9306,14 @@ ApplicationWindow {
                     }
                 }
 
-                ThemedButton {
-                    Layout.maximumWidth: 220
-                    text: {
-                        var recipient = noteDetailWindow.targetChatTitle.trim()
-                        if (recipient.length > 22) {
-                            recipient = recipient.substring(0, 21) + "…"
-                        }
-                        return "📤 " + (recipient.length > 0
-                                        ? i18n.tr("Send to %1").arg(recipient)
-                                        : i18n.tr("Send to Chat"))
-                    }
+                IconButton {
+                    variant: "primary"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    iconPath: root.icons.arrowUp
+                    tip: noteDetailWindow.targetChatTitle.trim().length > 0
+                         ? i18n.tr("Send to %1").arg(noteDetailWindow.targetChatTitle.trim())
+                         : i18n.tr("Send to Chat")
                     enabled: !noteDetailWindow.noteSendInFlight && !backend.sendingMessage && noteDetailWindow.targetChatGuid !== "" && (noteDetailTitleInput.text.trim().length > 0 || noteDetailBodyInput.text.trim().length > 0)
                     onClicked: {
                         if (noteDetailWindow.noteSendInFlight || backend.sendingMessage || noteDetailWindow.targetChatGuid === "") return
@@ -9135,22 +9626,17 @@ ApplicationWindow {
                         noteTitleInput.forceActiveFocus()
                     }
                 }
-                ThemedButton {
+                IconButton {
                     id: notesFullScreenBtn
                     objectName: "notesFullScreenBtn"
                     active: icloudNotesPopup.isFullScreen
-                    leftPadding: 10
-                    rightPadding: 10
-                    text: icloudNotesPopup.width < 660
-                          ? (icloudNotesPopup.isFullScreen ? "🗗" : "⛶")
-                          : (icloudNotesPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
+                    iconPath: icloudNotesPopup.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: icloudNotesPopup.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: icloudNotesPopup.isFullScreen = !icloudNotesPopup.isFullScreen
                 }
-                ThemedButton {
-                    variant: "close"
-                    text: "✕"
-                    leftPadding: 10
-                    rightPadding: 10
+                IconButton {
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
                     onClicked: icloudNotesPopup.close()
                 }
             }
@@ -9706,9 +10192,12 @@ ApplicationWindow {
                                 }
                             }
 
-                            ThemedButton {
-                                compact: true
-                                text: noteSideDetailPane.width < 460 ? ("📤 " + i18n.tr("Send")) : ("📤 " + i18n.tr("Send to Chat"))
+                            IconButton {
+                                variant: "primary"
+                                implicitWidth: 30
+                                implicitHeight: 30
+                                iconPath: root.icons.arrowUp
+                                tip: i18n.tr("Send to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
                                 enabled: backend.selectedChatGuid !== "" && (noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0)
                                 onClicked: {
                                     var textToSend = noteTitleInput.text.trim()
@@ -9720,9 +10209,9 @@ ApplicationWindow {
                                 }
                             }
 
-                            ThemedButton {
-                                compact: true
-                                text: "📋 " + i18n.tr("Copy")
+                            IconButton {
+                                iconPath: root.icons.copy
+                                tip: i18n.tr("Copy Note")
                                 enabled: noteTitleInput.text.trim().length > 0 || noteBodyInput.text.trim().length > 0
                                 onClicked: {
                                     var textToCopy = noteTitleInput.text.trim()
@@ -9897,18 +10386,17 @@ ApplicationWindow {
                         eventsListView.positionViewAtBeginning()
                     }
                 }
-                ThemedButton {
+                IconButton {
                     id: calendarFullScreenBtn
                     objectName: "calendarFullScreenBtn"
                     active: icloudCalendarPopup.isFullScreen
-                    text: icloudCalendarPopup.width < 640
-                          ? (icloudCalendarPopup.isFullScreen ? "🗗" : "⛶")
-                          : (icloudCalendarPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
+                    iconPath: icloudCalendarPopup.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: icloudCalendarPopup.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: icloudCalendarPopup.isFullScreen = !icloudCalendarPopup.isFullScreen
                 }
-                ThemedButton {
-                    variant: "close"
-                    text: "✕"
+                IconButton {
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
                     onClicked: icloudCalendarPopup.close()
                 }
             }
@@ -10047,9 +10535,9 @@ ApplicationWindow {
                             }
                         }
 
-                        ThemedButton {
-                            compact: true
-                            text: "📤 " + i18n.tr("Share")
+                        IconButton {
+                            iconPath: root.icons.share
+                            tip: i18n.tr("Share to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
                             enabled: backend.selectedChatGuid !== ""
                             onClicked: {
                                 var d = new Date(modelData.startMs || Date.now())
@@ -10243,22 +10731,22 @@ ApplicationWindow {
                         backend.syncIcloudPhotos()
                     }
                 }
-                ThemedButton {
-                    text: icloudPhotosPopup.width < 680 ? "🔄" : ("🔄 " + i18n.tr("Refresh"))
+                IconButton {
+                    iconPath: root.icons.refresh
+                    tip: i18n.tr("Refresh")
                     onClicked: backend.fetchIcloudPhotos(backend.icloudPhotosPage, false, true)
                 }
-                ThemedButton {
+                IconButton {
                     id: photosFullScreenBtn
                     objectName: "photosFullScreenBtn"
                     active: icloudPhotosPopup.isFullScreen
-                    text: icloudPhotosPopup.width < 680
-                          ? (icloudPhotosPopup.isFullScreen ? "🗗" : "⛶")
-                          : (icloudPhotosPopup.isFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
+                    iconPath: icloudPhotosPopup.isFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: icloudPhotosPopup.isFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
                     onClicked: icloudPhotosPopup.isFullScreen = !icloudPhotosPopup.isFullScreen
                 }
-                ThemedButton {
-                    variant: "close"
-                    text: "✕"
+                IconButton {
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
                     onClicked: icloudPhotosPopup.close()
                 }
             }
@@ -11135,7 +11623,83 @@ ApplicationWindow {
             color: theme.darkBackground
             border.width: 1
             border.color: theme.accent
-            MouseArea { anchors.fill: parent }
+            MouseArea { anchors.fill: parent; onClicked: contactShareMenu.visible = false }
+
+            // Share sheet for the contact (vCard)
+            Rectangle {
+                id: contactShareMenu
+                objectName: "contactShareMenu"
+                visible: false
+                z: 20
+                width: 230
+                height: contactShareCol.implicitHeight + 14
+                radius: 12
+                color: theme.darkerBackground
+                border.color: theme.muted
+                border.width: 1
+                anchors.top: parent.top
+                anchors.topMargin: 58
+                anchors.right: parent.right
+                anchors.rightMargin: 40
+                onVisibleChanged: if (!visible) contactShareBtn.forceActiveFocus()
+                readonly property string shareName: backend.selectedChatTitle
+                readonly property string shareAddress: backend.selectedChatAddress
+
+                ColumnLayout {
+                    id: contactShareCol
+                    anchors.fill: parent
+                    anchors.margins: 7
+                    spacing: 2
+                    Repeater {
+                        model: [
+                            { key: "send", label: "💬  " + i18n.tr("Send in Messages…") },
+                            { key: "copy", label: "📋  " + i18n.tr("Copy Contact") },
+                            { key: "save", label: "💾  " + i18n.tr("Save as vCard…") },
+                            { key: "open", label: "👤  " + i18n.tr("Open in Contacts App") }
+                        ]
+                        delegate: Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            height: 30
+                            radius: 7
+                            color: shareOptMouse.containsMouse ? theme.selection : "transparent"
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.left: parent.left
+                                anchors.leftMargin: 8
+                                text: modelData.label
+                                font.pixelSize: theme.fontSize - 1
+                                color: theme.brightForeground
+                            }
+                            MouseArea {
+                                id: shareOptMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    var name = contactShareMenu.shareName
+                                    var addr = contactShareMenu.shareAddress
+                                    contactShareMenu.visible = false
+                                    if (modelData.key === "send") {
+                                        var vcf = backend.writeContactVCardFile(addr, name)
+                                        if (vcf.length === 0) return
+                                        root.pendingSharedContactPath = vcf
+                                        root.closeContactInfo()
+                                        root.showToast("👤 " + i18n.tr("Pick a conversation to share %1").arg(name))
+                                        searchInput.forceActiveFocus()
+                                    } else if (modelData.key === "copy") {
+                                        backend.copyContactVCard(addr, name)
+                                    } else if (modelData.key === "save") {
+                                        backend.saveContactVCardAs(addr, name)
+                                    } else {
+                                        backend.openContactVCard(addr, name)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             ColumnLayout {
                 anchors.fill: parent
@@ -11173,6 +11737,43 @@ ApplicationWindow {
                             font.pixelSize: theme.fontSize - 2
                             color: theme.darkForeground
                             elide: Text.ElideRight
+                        }
+                    }
+                    // Share (Apple's square-and-arrow glyph) → share sheet for this contact
+                    Rectangle {
+                        id: contactShareBtn
+                        objectName: "contactShareBtn"
+                        visible: !backend.selectedChatIsGroup && backend.selectedChatAddress.length > 0
+                        Layout.alignment: Qt.AlignTop
+                        width: 30
+                        height: 30
+                        radius: 7
+                        color: (contactShareMouse.containsMouse || contactShareMenu.visible)
+                               ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.18) : "transparent"
+                        Accessible.role: Accessible.Button
+                        Accessible.name: i18n.tr("Share Contact")
+                        ToolTip.visible: contactShareMouse.containsMouse && !contactShareMenu.visible
+                        ToolTip.text: i18n.tr("Share Contact")
+                        ToolTip.delay: 400
+                        // Material Design Icons "export-variant" (Apache-2.0)
+                        Shape {
+                            anchors.centerIn: parent
+                            width: 24
+                            height: 24
+                            scale: 0.8
+                            antialiasing: true
+                            ShapePath {
+                                strokeWidth: -1
+                                fillColor: theme.accent
+                                PathSvg { path: "M12 1 8 5h3v9h2V5h3M18 23H6c-1.11 0-2-.9-2-2V9a2 2 0 0 1 2-2h3v2H6v12h12V9h-3V7h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2z" }
+                            }
+                        }
+                        MouseArea {
+                            id: contactShareMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: contactShareMenu.visible = !contactShareMenu.visible
                         }
                     }
                     Text {
@@ -15698,7 +16299,6 @@ ApplicationWindow {
             height: 50
             color: theme.overlayBackground
             z: 5
-            readonly property bool compactTopBar: photoViewerCard.width < 720
 
             MouseArea { anchors.fill: parent }
 
@@ -15708,15 +16308,8 @@ ApplicationWindow {
                 anchors.rightMargin: 14
                 spacing: 8
 
-                Text {
-                    text: photoViewerModal.currentPhoto.isVideo
-                          ? ("🎬 " + (photoViewerModal.currentPhoto.name || i18n.tr("Video")))
-                          : ("🖼 " + i18n.tr("Photo"))
-                    textFormat: Text.PlainText
-                    font.pixelSize: theme.fontSize + 1
-                    font.bold: true
-                    color: theme.brightForeground
-                    elide: Text.ElideRight
+                // No title: the photo speaks for itself (Apple Quick Look style)
+                Item {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 40
                 }
@@ -15740,46 +16333,27 @@ ApplicationWindow {
                 }
 
                 // Zoom Out (-)
-                Rectangle {
+                IconButton {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    width: 30
-                    radius: 7
-                    color: zoomOutMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: theme.muted
-                    Text {
-                        anchors.centerIn: parent
-                        text: "−"
-                        font.pixelSize: theme.fontSize + 2
-                        font.bold: true
-                        color: theme.brightForeground
-                    }
-                    MouseArea {
-                        id: zoomOutMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.zoomPhotoViewer(-0.25)
-                    }
+                    iconPath: root.icons.minus
+                    tip: i18n.tr("Zoom Out")
+                    onClicked: root.zoomPhotoViewer(-0.25)
                 }
 
                 // Zoom Reset Pill (100%)
                 Rectangle {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    implicitWidth: zoomPctTxt.implicitWidth + 14
-                    radius: 7
-                    color: zoomResetMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: root.photoViewerZoom !== 1.0 ? theme.accent : theme.muted
+                    height: 32
+                    implicitWidth: zoomPctTxt.implicitWidth + 16
+                    radius: 8
+                    color: zoomResetMouse.containsMouse ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16) : "transparent"
                     Text {
                         id: zoomPctTxt
                         anchors.centerIn: parent
                         text: Math.round(root.photoViewerZoom * 100) + "%"
                         font.pixelSize: theme.fontSize - 2
                         font.bold: true
-                        color: root.photoViewerZoom !== 1.0 ? theme.accent : theme.foreground
+                        color: (root.photoViewerZoom !== 1.0 || zoomResetMouse.containsMouse) ? theme.accent : theme.foreground
                     }
                     MouseArea {
                         id: zoomResetMouse
@@ -15792,94 +16366,62 @@ ApplicationWindow {
                             root.photoViewerPanY = 0
                         }
                     }
+                    ToolTip.visible: zoomResetMouse.containsMouse
+                    ToolTip.text: i18n.tr("Actual Size")
+                    ToolTip.delay: 400
                 }
 
                 // Zoom In (+)
-                Rectangle {
+                IconButton {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    width: 30
-                    radius: 7
-                    color: zoomInMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: theme.muted
-                    Text {
-                        anchors.centerIn: parent
-                        text: "+"
-                        font.pixelSize: theme.fontSize + 2
-                        font.bold: true
-                        color: theme.brightForeground
-                    }
-                    MouseArea {
-                        id: zoomInMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.zoomPhotoViewer(0.25)
-                    }
+                    iconPath: root.icons.plus
+                    tip: i18n.tr("Zoom In")
+                    onClicked: root.zoomPhotoViewer(0.25)
                 }
 
-                // Send to Active Chat Button
-                Rectangle {
+                // Send to Active Chat: same accent ↑ circle as the composer's Send
+                IconButton {
                     id: photoViewerSendBtn
                     objectName: "photoViewerSendBtn"
                     visible: backend.selectedChatGuid.length > 0 && !photoViewerModal.currentPhoto.isRemoteMedia && ((!!photoViewerModal.currentPhoto.guid && !photoViewerModal.currentPhoto.isCloudEvicted) || (!!photoViewerModal.currentPhoto.localUrl && photoViewerModal.currentPhoto.localUrl.length > 0))
-                    height: 30
-                    implicitWidth: sendViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: sendViewerMouse.containsMouse ? theme.accent : theme.selection
-                    border.width: 1
-                    border.color: theme.accent
-                    Text {
-                        id: sendViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar ? "📤" : ("📤 " + i18n.tr("Send"))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: theme.brightForeground
-                    }
-                    ToolTip.visible: sendViewerMouse.containsMouse
-                    ToolTip.text: i18n.tr("Send to ") + (backend.selectedChatTitle || i18n.tr("active chat"))
-                    MouseArea {
-                        id: sendViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            var cp = photoViewerModal.currentPhoto
-                            if (!cp || backend.selectedChatGuid.length === 0) return
-                            if (cp.localUrl && cp.localUrl.length > 0) {
-                                var lp = cp.localUrl
-                                if (lp.indexOf("file://") === 0) {
-                                    lp = decodeURIComponent(lp.slice(7))
-                                    if (/^\/[A-Za-z]:/.test(lp)) lp = lp.slice(1)
-                                }
-                                if (lp.indexOf("/") === 0 || /^[A-Za-z]:[\\/]/.test(lp)) {
-                                    backend.sendAttachment(backend.selectedChatGuid, lp)
-                                    root.closePhotoViewer()
-                                    return
-                                }
+                    variant: "primary"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    iconSize: 18
+                    iconPath: root.icons.arrowUp
+                    tip: i18n.tr("Add to message to %1").arg(backend.selectedChatTitle || i18n.tr("active chat"))
+                    // Attaches the photo to the composer (like iOS "Share → Messages"); nothing is sent yet
+                    onClicked: {
+                        var cp = photoViewerModal.currentPhoto
+                        var chatGuid = backend.selectedChatGuid
+                        if (!cp || chatGuid.length === 0) return
+                        if (cp.localUrl && cp.localUrl.length > 0) {
+                            var lp = cp.localUrl
+                            if (lp.indexOf("file://") === 0) {
+                                lp = decodeURIComponent(lp.slice(7))
+                                if (/^\/[A-Za-z]:/.test(lp)) lp = lp.slice(1)
                             }
-                            if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
-                                backend.shareIcloudPhotoToChat(backend.selectedChatGuid, cp.guid, cp.name || "photo.jpg")
+                            if (lp.indexOf("/") === 0 || /^[A-Za-z]:[\\/]/.test(lp)) {
                                 root.closePhotoViewer()
+                                root.stageIncomingFiles([lp], chatGuid)
+                                return
                             }
+                        }
+                        if (cp.guid && cp.guid.length > 0 && !cp.isCloudEvicted) {
+                            // Downloads it first, then stages it via onIcloudPhotoStaged
+                            backend.stageIcloudPhotoForChat(chatGuid, cp.guid, cp.name || "photo.jpg")
+                            root.closePhotoViewer()
                         }
                     }
                 }
 
                 // Open Externally / Open in Browser Button (Videos)
-                ThemedButton {
+                IconButton {
                     id: photoViewerOpenExternallyBtn
                     objectName: "photoViewerOpenExternallyBtn"
                     visible: Boolean(photoViewerModal.currentPhoto.isVideo && (photoViewerModal.currentPhoto.guid || photoViewerModal.currentPhoto.pageUrl))
-                    compact: true
-                    variant: "secondary"
-                    text: photoViewerTopBar.compactTopBar
-                          ? "↗"
-                          : ("↗ " + (photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open Externally")))
-                    ToolTip.visible: hovered
-                    ToolTip.text: photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open in External Player")
+                    iconPath: root.icons.openNew
+                    tip: photoViewerModal.currentPhoto.pageUrl ? i18n.tr("Open in Browser") : i18n.tr("Open in External Player")
                     onClicked: {
                         var cp = photoViewerModal.currentPhoto
                         if (cp && cp.pageUrl && cp.pageUrl.length > 0) {
@@ -15891,15 +16433,13 @@ ApplicationWindow {
                 }
 
                 // Delete iCloud Photo Button
-                ThemedButton {
+                IconButton {
                     id: photoViewerDeleteBtn
                     objectName: "photoViewerDeleteBtn"
                     visible: Boolean(photoViewerModal.currentPhoto.isIcloudPhoto && photoViewerModal.currentPhoto.guid)
-                    compact: true
                     variant: "danger"
-                    text: "🗑"
-                    ToolTip.visible: hovered
-                    ToolTip.text: i18n.tr("Delete from iCloud Photos")
+                    iconPath: root.icons.trash
+                    tip: i18n.tr("Delete from iCloud Photos")
                     onClicked: {
                         var cp = photoViewerModal.currentPhoto
                         if (!cp || !cp.guid) return
@@ -15933,90 +16473,34 @@ ApplicationWindow {
                 }
 
                 // Copy Image Button (Ctrl+C)
-                Rectangle {
+                IconButton {
                     visible: !photoViewerModal.currentPhoto.isVideo
-                    height: 30
-                    implicitWidth: copyViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: copyViewerMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: copyViewerMouse.containsMouse ? theme.accent : theme.muted
-                    Text {
-                        id: copyViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar ? "󰆏" : ("󰆏 " + i18n.tr("Copy"))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: copyViewerMouse.containsMouse ? theme.accent : theme.brightForeground
-                    }
-                    ToolTip.visible: copyViewerMouse.containsMouse
-                    ToolTip.text: i18n.tr("Copy Image (Ctrl+C)")
-                    MouseArea {
-                        id: copyViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            var cp = photoViewerModal.currentPhoto
-                            if (cp) {
-                                backend.copyImageToClipboard(cp.localUrl || "", cp.guid || "")
-                            }
+                    iconPath: root.icons.copy
+                    tip: i18n.tr("Copy Image (Ctrl+C)")
+                    onClicked: {
+                        var cp = photoViewerModal.currentPhoto
+                        if (cp) {
+                            backend.copyImageToClipboard(cp.localUrl || "", cp.guid || "")
                         }
                     }
                 }
 
                 // Full Screen / Compact Toggle Button
-                Rectangle {
+                IconButton {
                     id: photoViewerFullScreenBtn
                     objectName: "photoViewerFullScreenBtn"
-                    height: 30
-                    implicitWidth: fsViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: fsViewerMouse.containsMouse ? theme.selection : theme.lighterBackground
-                    border.width: 1
-                    border.color: root.photoViewerFullScreen ? theme.accent : theme.muted
-                    Text {
-                        id: fsViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar
-                              ? (root.photoViewerFullScreen ? "🗗" : "⛶")
-                              : (root.photoViewerFullScreen ? ("🗗 " + i18n.tr("Compact")) : ("⛶ " + i18n.tr("Full Screen")))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: root.photoViewerFullScreen ? theme.accent : theme.brightForeground
-                    }
-                    MouseArea {
-                        id: fsViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.photoViewerFullScreen = !root.photoViewerFullScreen
-                    }
+                    active: root.photoViewerFullScreen
+                    iconPath: root.photoViewerFullScreen ? root.icons.fsExit : root.icons.fs
+                    tip: root.photoViewerFullScreen ? i18n.tr("Exit Full Screen") : i18n.tr("Full Screen")
+                    onClicked: root.photoViewerFullScreen = !root.photoViewerFullScreen
                 }
 
                 // Close Button (Esc)
-                Rectangle {
-                    height: 30
-                    implicitWidth: closeViewerTxt.implicitWidth + 16
-                    radius: 7
-                    color: closeViewerMouse.containsMouse ? "#c53b53" : theme.lighterBackground
-                    border.width: 1
-                    border.color: closeViewerMouse.containsMouse ? "#f7768e" : theme.muted
-                    Text {
-                        id: closeViewerTxt
-                        anchors.centerIn: parent
-                        text: photoViewerTopBar.compactTopBar ? "✕" : ("✕ " + i18n.tr("Close (Esc)"))
-                        font.pixelSize: theme.fontSize - 2
-                        font.bold: true
-                        color: closeViewerMouse.containsMouse ? "#ffffff" : theme.brightForeground
-                    }
-                    MouseArea {
-                        id: closeViewerMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.closePhotoViewer()
-                    }
+                IconButton {
+                    objectName: "photoViewerCloseBtn"
+                    iconPath: root.icons.close
+                    tip: i18n.tr("Close (Esc)")
+                    onClicked: root.closePhotoViewer()
                 }
             }
         }
@@ -16485,8 +16969,10 @@ ApplicationWindow {
         color: theme.darkerBackground
         border.color: theme.muted
         border.width: 1
-        x: Math.max(12, root.width - width - 150)
-        y: 48
+        // Drops down from the filter button at the left of the sidebar search row
+        // (bound to the button, so it follows when the iCloud strip is shown or hidden)
+        x: visible ? topFilterMenuBtn.mapToItem(filterMenuPopup.parent, 0, 0).x : 12
+        y: visible ? topFilterMenuBtn.mapToItem(filterMenuPopup.parent, 0, topFilterMenuBtn.height + 6).y : 90
 
         ColumnLayout {
             id: filterMenuCol
@@ -16557,7 +17043,7 @@ ApplicationWindow {
         color: theme.darkerBackground
         border.color: theme.muted
         border.width: 1
-        x: Math.max(12, leftSidebarPane.width + 12)
+        x: Math.max(12, Math.min(root.width - width - 12, leftSidebarPane.width + 12))
         y: Math.max(12, root.height - height - 64)
 
         ColumnLayout {
@@ -16565,38 +17051,6 @@ ApplicationWindow {
             anchors.fill: parent
             anchors.margins: 7
             spacing: 2
-
-            // Paste Image from Clipboard
-            Rectangle {
-                Layout.fillWidth: true
-                height: 30
-                radius: 7
-                color: appPasteMouse.containsMouse ? theme.selection : "transparent"
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.left: parent.left
-                    anchors.leftMargin: 8
-                    text: "📋  " + i18n.tr("Paste Image (Ctrl+V)")
-                    font.pixelSize: theme.fontSize - 1
-                    color: theme.brightForeground
-                }
-                MouseArea {
-                    id: appPasteMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        composerAppsMenu.visible = false
-                        var pastedPath = backend.pasteClipboardImageToTempFile()
-                        if (pastedPath && pastedPath.length > 0 && backend.selectedChatGuid.length > 0) {
-                            root.stageAttachment(pastedPath, pastedPath.split("/").pop(), backend.selectedChatGuid)
-                            root.showToast("📎 " + i18n.tr("Image staged — press Enter or Send"))
-                        } else {
-                            root.showToast(i18n.tr("No image on clipboard (or drag & drop a file)"))
-                        }
-                    }
-                }
-            }
 
             // iCloud Photos Hub
             Rectangle {
@@ -16611,7 +17065,7 @@ ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "☁️  " + i18n.tr("iCloud & iMessage Photos")
+                    text: "☁️  " + i18n.tr("Photos")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
@@ -16628,37 +17082,38 @@ ApplicationWindow {
                 }
             }
 
-            // Send with Effect
+            // Files from this computer (photos, videos, documents)
             Rectangle {
-                id: effectBtn
-                objectName: "composerEffectBtn"
-                visible: root.editTargetGuid === ""
+                id: composerPickFilesBtn
+                objectName: "composerPickFilesBtn"
                 Layout.fillWidth: true
                 height: 30
                 radius: 7
-                color: effectBtnMouse.containsMouse ? theme.selection : "transparent"
+                color: appPickFilesMouse.containsMouse ? theme.selection : "transparent"
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "✨  " + i18n.tr("Send with Effect")
+                    text: "📎  " + i18n.tr("Files…")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
                 MouseArea {
-                    id: effectBtnMouse
+                    id: appPickFilesMouse
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         composerAppsMenu.visible = false
-                        effectMenuPopup.visible = !effectMenuPopup.visible
-                        scheduleMenuPopup.visible = false
+                        var chatGuid = backend.selectedChatGuid
+                        if (chatGuid.length === 0) return
+                        var picked = backend.pickAttachmentFiles()
+                        if (picked && picked.length > 0) root.stageIncomingFiles(picked, chatGuid)
                     }
                 }
             }
 
-            // Send Later
+            // Send Later: arms the composer; Send then schedules instead of sending
             Rectangle {
                 id: scheduleBtn
                 objectName: "composerScheduleBtn"
@@ -16671,7 +17126,7 @@ ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.leftMargin: 8
-                    text: "🕒  " + i18n.tr("Send Later")
+                    text: "🕒  " + i18n.tr("Send Later…")
                     font.pixelSize: theme.fontSize - 1
                     color: theme.brightForeground
                 }
@@ -16682,11 +17137,12 @@ ApplicationWindow {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         composerAppsMenu.visible = false
-                        scheduleMenuPopup.visible = !scheduleMenuPopup.visible
                         effectMenuPopup.visible = false
+                        scheduleMenuPopup.visible = true
                     }
                 }
             }
+
         }
     }
 
@@ -16734,16 +17190,7 @@ ApplicationWindow {
             }
 
             Repeater {
-                model: [
-                    { name: "💥 " + i18n.tr("Slam"), id: "com.apple.MobileSMS.expressivesend.impact" },
-                    { name: "📢 " + i18n.tr("Loud"), id: "com.apple.MobileSMS.expressivesend.loud" },
-                    { name: "🪶 " + i18n.tr("Gentle"), id: "com.apple.MobileSMS.expressivesend.gentle" },
-                    { name: "🕵️ " + i18n.tr("Invisible Ink"), id: "com.apple.MobileSMS.expressivesend.invisibleink" },
-                    { name: "🎉 " + i18n.tr("Confetti"), id: "com.apple.messages.effect.CKConfettiEffect" },
-                    { name: "✨ " + i18n.tr("Lasers"), id: "com.apple.messages.effect.CKLasersEffect" },
-                    { name: "🎆 " + i18n.tr("Fireworks"), id: "com.apple.messages.effect.CKFireworksEffect" },
-                    { name: "🗣️ " + i18n.tr("Echo"), id: "com.apple.messages.effect.CKEchoEffect" }
-                ]
+                model: root.sendEffects
                 delegate: Rectangle {
                     required property var modelData
                     readonly property bool hasStagedAttachment: (root.stagedAttachments.length > 0 || root.stagedAttachmentPath.length > 0) && root.isStagedAttachmentForChat(backend.selectedChatGuid)
@@ -16769,26 +17216,8 @@ ApplicationWindow {
                         enabled: !parent.hasStagedAttachment
                         cursorShape: parent.hasStagedAttachment ? Qt.ArrowCursor : Qt.PointingHandCursor
                         onClicked: {
-                            if (backend.selectedChatGuid.length === 0 || parent.hasStagedAttachment || root.editTargetGuid !== "") return;
-                            effectMenuPopup.visible = false;
-                            var txt = composerInput.text.trim();
-                            if (txt.length === 0) {
-                                root.pendingSendEffectId = modelData.id;
-                                root.pendingSendEffectName = modelData.name;
-                                composerInput.forceActiveFocus();
-                                return;
-                            }
-                            root.pendingSendEffectId = "";
-                            root.pendingSendEffectName = "";
-                            backend.sendMessageWithEffect(txt, modelData.id, root.replyTargetGuid);
-                            root.triggerExpressiveEffect(modelData.id || modelData.name);
-                            composerInput.text = "";
-                            root.showEmojiPicker = false;
-                            root.emojiAutocompleteResults = [];
-                            root.replyTargetGuid = "";
-                            root.replyTargetSender = "";
-                            root.replyTargetText = "";
-                            messageListView.scrollToBottom();
+                            if (parent.hasStagedAttachment) return;
+                            root.pickSendEffect(modelData);
                         }
                     }
                 }
@@ -17535,6 +17964,7 @@ ApplicationWindow {
     // Schedule Message Menu Popup
     Rectangle {
         id: scheduleMenuPopup
+        objectName: "scheduleMenuPopup"
         visible: false
         z: 995
         width: 220
@@ -17543,8 +17973,8 @@ ApplicationWindow {
         color: theme.darkerBackground
         border.color: theme.muted
         border.width: 1
-        x: Math.max(12, Math.min(root.width - width - 12, root.width - 240))
-        y: Math.max(12, root.height - height - 80)
+        x: Math.max(12, Math.min(root.width - width - 12, leftSidebarPane.width + 12))
+        y: Math.max(12, root.height - height - 64)
 
         ColumnLayout {
             id: schedCol
@@ -17591,11 +18021,6 @@ ApplicationWindow {
                         onClicked: {
                             scheduleMenuPopup.visible = false;
                             if (backend.selectedChatGuid.length === 0 || root.editTargetGuid !== "") return;
-                            var txt = composerInput.text.trim();
-                            if (txt.length === 0) {
-                                root.showToast("Type a message to schedule");
-                                return;
-                            }
                             var sendTime = Date.now() + (modelData.offsetMs || 0);
                             if (modelData.special === "tomorrow9am") {
                                 var d = new Date();
@@ -17603,9 +18028,8 @@ ApplicationWindow {
                                 d.setHours(9, 0, 0, 0);
                                 sendTime = d.getTime();
                             }
-                            backend.scheduleMessage(txt, sendTime);
-                            composerInput.text = "";
-                            root.showToast("✓ Scheduled message");
+                            // Nothing is sent yet: the composer shows a dotted outline and when it will go
+                            root.armSendLater(sendTime);
                         }
                     }
                 }
@@ -18066,4 +18490,67 @@ ApplicationWindow {
         }
     }
 
+
+    // Drag & drop photos and files (from a file manager, or images/links dragged out of a browser)
+    DropArea {
+        id: conversationDropArea
+        objectName: "conversationDropArea"
+        anchors.fill: parent
+        z: 990
+        // Off while a modal or popup is open, so drops can't land in a hidden conversation
+        enabled: backend.selectedChatGuid.length > 0 && !root._blockingModalOrPopupOpen && !root.showContactInfo
+        property rect paneRect: Qt.rect(0, 0, 0, 0)
+        function droppedUrls(drop) {
+            var out = []
+            if (drop.hasUrls) {
+                for (var i = 0; i < drop.urls.length; ++i) out.push(drop.urls[i].toString())
+            }
+            if (out.length === 0 && drop.hasHtml) {
+                // Browsers put dragged images in HTML as <img src="…">
+                var m = /<img[^>]+src\s*=\s*["']([^"']+)["']/i.exec(drop.html)
+                if (m && /^(https?:|file:)/i.test(m[1])) out.push(m[1])
+            }
+            if (out.length === 0 && drop.hasText) {
+                var lines = drop.text.split(/\r?\n/)
+                for (var j = 0; j < lines.length; ++j) {
+                    var t = lines[j].trim()
+                    if (/^(https?|file):\/\//i.test(t)) out.push(t)
+                }
+            }
+            return out
+        }
+        onEntered: function(drag) {
+            // Only files, dragged web images and links: plain text drags (e.g. selected words into
+            // the composer or search field) pass through untouched
+            if (droppedUrls(drag).length === 0) { drag.accepted = false; return }
+            drag.acceptProposedAction()
+            var p = conversationPane.mapToItem(root.contentItem, 0, 0)
+            paneRect = Qt.rect(p.x, p.y, conversationPane.width, conversationPane.height)
+        }
+        onDropped: function(drop) {
+            var urls = droppedUrls(drop)
+            if (urls.length === 0) return
+            drop.acceptProposedAction()
+            backend.importDroppedUrls(urls, backend.selectedChatGuid)
+        }
+
+        Rectangle {
+            visible: conversationDropArea.containsDrag
+            x: conversationDropArea.paneRect.x + 12
+            y: conversationDropArea.paneRect.y + 12
+            width: Math.max(0, conversationDropArea.paneRect.width - 24)
+            height: Math.max(0, conversationDropArea.paneRect.height - 24)
+            radius: 14
+            color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.10)
+            border.width: 2
+            border.color: theme.accent
+            Text {
+                anchors.centerIn: parent
+                text: i18n.tr("Drop to add to your message")
+                font.pixelSize: theme.fontSize + 1
+                font.bold: true
+                color: theme.accent
+            }
+        }
+    }
 }

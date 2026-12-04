@@ -382,6 +382,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool icloudPhotosEnabled READ icloudPhotosEnabled WRITE setIcloudPhotosEnabled NOTIFY icloudHubModulesChanged)
     Q_PROPERTY(bool sendingMessage READ sendingMessage NOTIFY sendingMessageChanged)
     Q_PROPERTY(bool multimediaSupported READ multimediaSupported CONSTANT)
+    // Chats (canonical GUIDs) where the other side is currently typing
+    Q_PROPERTY(QStringList typingChatGuids READ typingChatGuids NOTIFY typingChanged)
 
 
 public:
@@ -725,6 +727,14 @@ public:
     Q_INVOKABLE void seedDemoData() { loadDemoData(); }
     Q_INVOKABLE void saveContact(const QString &firstName, const QString &lastName, const QString &phone, const QString &email);
     Q_INVOKABLE void syncContactsNow();
+    QStringList typingChatGuids() const { return m_typingExpiry.keys(); }
+    Q_INVOKABLE bool isChatTyping(const QString &chatGuid) const;
+    // Composer activity: shows our typing bubble on the other side while text is entered
+    Q_INVOKABLE void notifyComposerTyping(const QString &chatGuid, bool hasText);
+    Q_INVOKABLE void stopComposerTyping();
+    void handleTypingIndicatorForTest(const QString &chatGuid, bool display) { applyRemoteTyping(chatGuid, display); }
+    void addChatAliasForTest(const QString &from, const QString &to) { m_canonicalChatAliases.insert(from, to); }
+    QString outgoingTypingChatGuidForTest() const { return m_outgoingTypingChatGuid; }
     // A Mac contact's fields for Edit Contact: firstName, lastName, phone, email, and
     // rows ({label, value}) for every populated field. found=false when unknown.
     Q_INVOKABLE QVariantMap contactDetails(const QString &address) const;
@@ -748,6 +758,17 @@ public:
     Q_INVOKABLE QString pasteClipboardImageToTempFile();
     Q_INVOKABLE bool sendAttachment(const QString &chatGuid, const QString &filePath, const QString &caption = QString());
     Q_INVOKABLE bool sendAttachments(const QString &chatGuid, const QStringList &filePaths, const QString &caption = QString());
+    // "+" menu → Files…: themed Qt file picker; returns local paths (empty if cancelled)
+    Q_INVOKABLE QStringList pickAttachmentFiles();
+    // Drag & drop: local file URLs resolve at once, web URLs (images dragged out of a browser)
+    // download to a private temp file first. Each result arrives via droppedAttachmentReady.
+    Q_INVOKABLE void importDroppedUrls(const QStringList &urls, const QString &chatGuid);
+    // Contact card share menu (vCard 3.0)
+    Q_INVOKABLE QString contactVCard(const QString &address, const QString &displayName) const;
+    Q_INVOKABLE QString writeContactVCardFile(const QString &address, const QString &displayName) const;
+    Q_INVOKABLE void copyContactVCard(const QString &address, const QString &displayName);
+    Q_INVOKABLE bool saveContactVCardAs(const QString &address, const QString &displayName);
+    Q_INVOKABLE void openContactVCard(const QString &address, const QString &displayName);
     // Audio, Voice, Effects & Scheduling
     Q_INVOKABLE static bool isAudioAttachment(const QString &mimeType, const QString &fileName);
     Q_INVOKABLE static bool isVideoAttachment(const QString &mimeType, const QString &fileName);
@@ -768,8 +789,18 @@ public:
     Q_INVOKABLE bool canSendRecordedVoiceMemoToSelectedChat() const;
     Q_INVOKABLE void refreshAudioDevices();
     Q_INVOKABLE void sendMessageWithEffect(const QString &text, const QString &effectId, const QString &replyToGuid = QString());
-    Q_INVOKABLE void scheduleMessage(const QString &text, qint64 sendAtMs);
+    // Send Later: a new schedule for the open chat, or (with scheduleId) an edit of an existing one
+    // effectId / replyToGuid ride along with the schedule (the relay sends them at sendAtMs)
+    Q_INVOKABLE void scheduleMessage(const QString &text, qint64 sendAtMs, const QString &scheduleId = QString(),
+                                     const QString &effectId = QString(), const QString &replyToGuid = QString());
     Q_INVOKABLE void cancelScheduledMessage(const QString &scheduleId);
+    // Pending scheduled messages for one conversation, soonest first
+    Q_INVOKABLE QVariantList scheduledMessagesForChat(const QString &chatGuid) const;
+    Q_INVOKABLE void fetchScheduledMessages();
+    // Short bubble-pop for UI moments (send-options popout); respects the sound setting
+    Q_INVOKABLE void playPopSound();
+    int popSoundPlayCountForTest() const { return m_popSoundPlayCountForTest; }
+    void applyScheduledMessagesResponseForTest(const QByteArray &body) { applyScheduledMessagesResponse(body); }
     Q_INVOKABLE void addParticipantToActiveChat(const QString &address);
     Q_INVOKABLE void removeParticipantFromActiveChat(const QString &address);
     Q_INVOKABLE void syncChatStateToServer();
@@ -1006,6 +1037,7 @@ signals:
     void notificationsChanged();
     void omarchyDndChanged();
     void chatsChanged();
+    void typingChanged();
     void contactsChanged();
     void aboutToChangeMessages();
     void messagesChanged();
@@ -1019,6 +1051,8 @@ signals:
     void voiceRecordingChanged();
     void audioDevicesChanged();
     void scheduledMessagesChanged();
+    // The relay rejected a new or edited schedule; its text is handed back so it isn't lost
+    void scheduledMessageFailed(const QString &chatGuid, const QString &text);
     void updateStateChanged();
     void cloudSignInStateChanged();
     void cloudSignInCompleted(const QString &email, const QString &serverUrl);
@@ -1026,6 +1060,7 @@ signals:
     void toastMessage(const QString &text);
     void requestRaiseWindow();
     void attachmentSendRejected(const QString &chatGuid, const QStringList &rejectedPaths, const QString &unsentCaption);
+    void droppedAttachmentReady(const QString &path, const QString &chatGuid);
     void attachmentReady(const QString &attachmentGuid, const QString &localUrl);
     void videoPosterReady(const QString &attachmentGuid, const QString &posterUrl);
     void linkPreviewUpdated(const QString &messageGuid, const QVariantMap &previewData);
@@ -1195,6 +1230,29 @@ private:
     QTimer m_reconnectTimer;
     QTimer m_socketReconnectTimer;
     QTimer m_contactsRefreshTimer;
+    QTimer m_autoSyncTimer;
+    QTimer m_typingExpiryTimer;
+    QTimer m_outgoingTypingIdleTimer;
+    QHash<QString, qint64> m_typingExpiry;      // canonical chat guid -> expiry (ms since epoch)
+    QString m_outgoingTypingChatGuid;            // chat we've told the relay we're typing in
+    qint64 m_outgoingTypingSentMs = 0;
+    // Typing start/stop go to the relay one at a time, so a stop can't overtake its start
+    QList<QPair<QString, bool>> m_typingRequestQueue;
+    bool m_typingRequestInFlight = false;
+    void applyRemoteTyping(const QString &chatGuid, bool display);
+    QString typingChatKey(const QString &chatGuid) const;
+    void sendTypingState(const QString &chatGuid, bool typing);
+    void sendNextTypingRequest();
+    void backgroundSync();
+    void applyScheduledMessagesResponse(const QByteArray &body);
+    void upsertScheduledMessage(const QVariantMap &raw);
+    bool removeScheduledMessage(const QString &scheduleId);
+    // Schedules whose POST / DELETE is still in flight, so a background fetch can't undo them
+    QSet<QString> m_pendingScheduleIds;
+    QSet<QString> m_pendingCancelScheduleIds;
+    void dispatchDueLocalScheduledMessages();
+    QTimer m_scheduleDispatchTimer;
+    int m_popSoundPlayCountForTest = 0;
     QString m_socketSid;
     bool m_socketConnecting = false;
     mutable QTimer m_saveCacheTimer;

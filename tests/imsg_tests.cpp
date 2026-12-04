@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QQmlApplicationEngine>
@@ -2811,12 +2812,13 @@ private slots:
         QCOMPARE(byGuid(QStringLiteral("m-new")).value(QStringLiteral("text")).toString(), QStringLiteral("Final wording"));
 
         // An unsent draft survives editing (saved and cancelled), and effect/schedule are hidden meanwhile
+        // Send Later lives in the "+" menu; it is hidden while editing a sent message
         QObject *appsMenu = win->findChild<QObject *>(QStringLiteral("composerAppsMenu"));
-        QObject *effectBtn = win->findChild<QObject *>(QStringLiteral("composerEffectBtn"));
         QObject *scheduleBtn = win->findChild<QObject *>(QStringLiteral("composerScheduleBtn"));
-        QVERIFY(appsMenu && effectBtn && scheduleBtn);
+        QVERIFY(appsMenu && scheduleBtn);
         appsMenu->setProperty("visible", true);
-        QVERIFY(effectBtn->property("visible").toBool());
+        QVERIFY(scheduleBtn->property("visible").toBool());
+        QObject *effectBtn = scheduleBtn;  // same visibility rule as the effect shortcuts on Send
         composer->setProperty("text", QStringLiteral("half-written draft"));
         QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording")));
         QCOMPARE(composer->property("text").toString(), QStringLiteral("Final wording"));
@@ -2835,6 +2837,191 @@ private slots:
         composer->setProperty("text", QStringLiteral("Final wording!"));
         QMetaObject::invokeMethod(win, "sendComposerContent");
         QCOMPARE(composer->property("text").toString(), QStringLiteral("half-written draft"));
+
+        // Send Later: arming outlines the composer; Send then schedules instead of sending
+        const int msgsBefore = b.messages().size();
+        const double when = double(QDateTime::currentMSecsSinceEpoch() + 3600000);
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, when));
+        auto *outline = win->findChild<QQuickItem *>(QStringLiteral("composerScheduledOutline"));
+        QVERIFY(outline && outline->isVisible());
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.messages().size(), msgsBefore);
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(composer->property("text").toString(), QString());
+        QCOMPARE(win->property("armedSendAtMs").toDouble(), 0.0);
+        QVERIFY(!outline->isVisible());
+        // Edit loads it back armed; sending again updates the same schedule
+        const QVariantMap sched = b.scheduledMessages().first().toMap();
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(sched)));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("half-written draft"));
+        QCOMPARE(win->property("editingScheduleId").toString(), sched.value(QStringLiteral("id")).toString());
+        composer->setProperty("text", QStringLiteral("finished draft"));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("finished draft"));
+
+        // Editing a schedule keeps an unsent draft: cancelling the edit puts it back
+        composer->setProperty("text", QStringLiteral("my unsent draft"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("finished draft"));
+        QMetaObject::invokeMethod(win, "disarmSendLater");
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("my unsent draft"));
+        // ...and so does saving the edit
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        composer->setProperty("text", QStringLiteral("finished draft, v2"));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("my unsent draft"));
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("finished draft, v2"));
+        b.cancelScheduledMessage(sched.value(QStringLiteral("id")).toString());
+        QVERIFY(b.scheduledMessages().isEmpty());
+
+        // A chosen effect and reply go with the scheduled message, and are cleared after
+        const QString loud = QStringLiteral("com.apple.MobileSMS.expressivesend.loud");
+        win->setProperty("pendingSendEffectId", loud);
+        win->setProperty("replyTargetGuid", QStringLiteral("m-new"));
+        composer->setProperty("text", QStringLiteral("with style"));
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, when));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("effectId")).toString(), loud);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("replyToGuid")).toString(), QStringLiteral("m-new"));
+        QCOMPARE(win->property("pendingSendEffectId").toString(), QString());
+        QCOMPARE(win->property("replyTargetGuid").toString(), QString());
+        // Editing it loads its own effect and reply, so saving keeps them; the draft's come back after
+        const QString gentle = QStringLiteral("com.apple.MobileSMS.expressivesend.gentle");
+        win->setProperty("pendingSendEffectId", gentle);
+        win->setProperty("replyTargetGuid", QStringLiteral("m-old"));
+        composer->setProperty("text", QStringLiteral("draft with its own effect"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QCOMPARE(win->property("pendingSendEffectId").toString(), loud);
+        QVERIFY(!win->property("pendingSendEffectName").toString().isEmpty());
+        QCOMPARE(win->property("replyTargetGuid").toString(), QStringLiteral("m-new"));
+        composer->setProperty("text", QStringLiteral("with style, edited"));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("with style, edited"));
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("effectId")).toString(), loud);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("replyToGuid")).toString(), QStringLiteral("m-new"));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("draft with its own effect"));
+        QCOMPARE(win->property("pendingSendEffectId").toString(), gentle);
+        QCOMPARE(win->property("replyTargetGuid").toString(), QStringLiteral("m-old"));
+        // ...and cancelling the edit restores them too
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QMetaObject::invokeMethod(win, "disarmSendLater");
+        QCOMPARE(win->property("pendingSendEffectId").toString(), gentle);
+        QCOMPARE(win->property("replyTargetGuid").toString(), QStringLiteral("m-old"));
+        win->setProperty("pendingSendEffectId", QString());
+        win->setProperty("pendingSendEffectName", QString());
+        win->setProperty("replyTargetGuid", QString());
+        composer->setProperty("text", QString());
+
+        // Editing a sent message and editing a schedule exclude each other
+        auto *sendLaterBar = win->findChild<QQuickItem *>(QStringLiteral("scheduledSendBar"));
+        QVERIFY(sendLaterBar);
+        QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording!")));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QCOMPARE(win->property("editTargetGuid").toString(), QString());
+        QVERIFY(!win->property("editingScheduleId").toString().isEmpty());
+        QVERIFY(sendLaterBar->isVisible());
+        QMetaObject::invokeMethod(win, "sendComposerContent");  // saves the schedule, never edits m-new
+        QCOMPARE(byGuid(QStringLiteral("m-new")).value(QStringLiteral("text")).toString(), QStringLiteral("Final wording!"));
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("with style, edited"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        QMetaObject::invokeMethod(win, "startEditing", Q_ARG(QVariant, QStringLiteral("m-new")), Q_ARG(QVariant, QStringLiteral("Final wording!")));
+        QCOMPARE(win->property("editingScheduleId").toString(), QString());
+        QCOMPARE(win->property("armedSendAtMs").toDouble(), 0.0);
+        QVERIFY(!sendLaterBar->isVisible());
+        QMetaObject::invokeMethod(win, "cancelEditing");
+        b.cancelScheduledMessage(b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString());
+
+        // Picking an emoji is a real edit: it announces typing even though focus was in the picker
+        b.stopComposerTyping();
+        QCOMPARE(b.outgoingTypingChatGuidForTest(), QString());
+        composer->setProperty("text", QString());
+        win->setProperty("showEmojiPicker", true);
+        auto *emojiSearch = win->findChild<QQuickItem *>(QStringLiteral("emojiSearchField"));
+        QVERIFY(emojiSearch);
+        emojiSearch->forceActiveFocus();  // as opening the picker does
+        QVERIFY(!composer->property("activeFocus").toBool());
+        QMetaObject::invokeMethod(win, "insertEmojiAtCursor", Q_ARG(QVariant, QStringLiteral("🙂")));
+        win->setProperty("showEmojiPicker", false);
+        QCOMPARE(b.outgoingTypingChatGuidForTest(), b.resolveCanonicalChatGuid(chatGuid));
+        b.stopComposerTyping();
+        composer->setProperty("text", QString());
+
+        // An effect picked while Send Later is armed goes with the scheduled message, not out now
+        const int sentBefore = b.messages().size();
+        composer->setProperty("text", QStringLiteral("with an effect, later"));
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, when));
+        const QVariantMap loudEffect{{QStringLiteral("id"), loud}, {QStringLiteral("name"), QStringLiteral("Loud")}};
+        QMetaObject::invokeMethod(win, "pickSendEffect", Q_ARG(QVariant, QVariant(loudEffect)));
+        QCOMPARE(b.messages().size(), sentBefore);
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("effectId")).toString(), loud);
+
+        // Leaving the chat mid-edit of a schedule: the draft's reply and effect don't follow to the next chat
+        win->setProperty("pendingSendEffectId", gentle);
+        win->setProperty("replyTargetGuid", QStringLiteral("m-old"));
+        composer->setProperty("text", QStringLiteral("draft in the first chat"));
+        QMetaObject::invokeMethod(win, "editScheduledMessage", Q_ARG(QVariant, QVariant(b.scheduledMessages().first().toMap())));
+        const QString otherChat = QStringLiteral("iMessage;-;+15555550111");
+        b.selectChat(otherChat);
+        QCOMPARE(win->property("editingScheduleId").toString(), QString());
+        QCOMPARE(win->property("pendingSendEffectId").toString(), QString());
+        QCOMPARE(win->property("replyTargetGuid").toString(), QString());
+        QCOMPARE(composer->property("text").toString(), QString());
+
+        // A schedule the relay rejects for a chat that isn't open comes back in that chat's draft
+        emit b.scheduledMessageFailed(chatGuid, QStringLiteral("rejected text"));
+        QCOMPARE(composer->property("text").toString(), QString());
+        b.selectChat(chatGuid);
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("draft in the first chat\nrejected text"));
+        // In the open chat it's added to what's there, not swapped in
+        composer->setProperty("text", QStringLiteral("typing something"));
+        emit b.scheduledMessageFailed(chatGuid, QStringLiteral("rejected again"));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("typing something\nrejected again"));
+        composer->setProperty("text", QString());
+        b.cancelScheduledMessage(b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString());
+
+        // Attachments can't be scheduled: nothing is dropped silently, the composer stays armed
+        QMetaObject::invokeMethod(win, "stageAttachment", Q_ARG(QVariant, QStringLiteral("/tmp/example.png")),
+                                  Q_ARG(QVariant, QStringLiteral("example.png")), Q_ARG(QVariant, chatGuid));
+        composer->setProperty("text", QStringLiteral("look at this"));
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, when));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QVERIFY(b.scheduledMessages().isEmpty());
+        QCOMPARE(win->property("stagedAttachmentPath").toString(), QStringLiteral("/tmp/example.png"));
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("look at this"));
+        QVERIFY(win->property("armedSendAtMs").toDouble() > 0);
+        QMetaObject::invokeMethod(win, "clearStagedAttachment");
+
+        // A time that passed while armed asks for a new one instead of sending now
+        auto *schedMenu = win->findChild<QQuickItem *>(QStringLiteral("scheduleMenuPopup"));
+        QVERIFY(schedMenu);
+        QMetaObject::invokeMethod(win, "armSendLater", Q_ARG(QVariant, double(QDateTime::currentMSecsSinceEpoch() - 1000)));
+        QMetaObject::invokeMethod(win, "sendComposerContent");
+        QVERIFY(b.scheduledMessages().isEmpty());
+        QCOMPARE(b.messages().size(), msgsBefore);
+        QVERIFY(schedMenu->isVisible());
+        schedMenu->setVisible(false);
+        // Esc disarms
+        QMetaObject::invokeMethod(win, "handleEscapePostVoiceFallback");
+        QCOMPARE(win->property("armedSendAtMs").toDouble(), 0.0);
+        QCOMPARE(composer->property("text").toString(), QStringLiteral("look at this"));
+        composer->setProperty("text", QString());
+
+        // A contact shared from a card lands in the chat that's already open, and Esc cancels a share
+        QTemporaryFile vcf(QDir::tempPath() + QStringLiteral("/share-XXXXXX.vcf"));
+        QVERIFY(vcf.open());
+        vcf.write("BEGIN:VCARD\r\nEND:VCARD\r\n");
+        vcf.flush();
+        win->setProperty("pendingSharedContactPath", vcf.fileName());
+        QMetaObject::invokeMethod(win, "focusAndScrollChat");
+        QTRY_COMPARE(win->property("stagedAttachmentPath").toString(), vcf.fileName());
+        QCOMPARE(win->property("pendingSharedContactPath").toString(), QString());
+        QMetaObject::invokeMethod(win, "clearStagedAttachment");
+        win->setProperty("pendingSharedContactPath", vcf.fileName());
+        QMetaObject::invokeMethod(win, "handleEscapePostVoiceFallback");
+        QCOMPARE(win->property("pendingSharedContactPath").toString(), QString());
     }
 
     void testOverlappingEditsAndNonJsonRepliesDontClobber() {
@@ -5450,8 +5637,43 @@ private slots:
         const QString scheduleId = schedItem.value(QStringLiteral("id")).toString();
         QVERIFY(!scheduleId.isEmpty());
 
+        // Editing keeps the id and the conversation, and only changes text/time
+        backend.scheduleMessage(QStringLiteral("Meeting moved"), sendTime + 60000, scheduleId);
+        QCOMPARE(backend.scheduledMessages().size(), 1);
+        QCOMPARE(backend.scheduledMessagesForChat(chatGuid).size(), 1);
+        QCOMPARE(backend.scheduledMessagesForChat(chatGuid).first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("Meeting moved"));
+        QCOMPARE(backend.scheduledMessagesForChat(chatGuid).first().toMap().value(QStringLiteral("sendAtMs")).toLongLong(), sendTime + 60000);
+
         backend.cancelScheduledMessage(scheduleId);
         QVERIFY(backend.scheduledMessages().isEmpty());
+
+        // The relay's list (message/sendAt keys) replaces ours; sent items are dropped
+        backend.applyScheduledMessagesResponseForTest(QByteArrayLiteral(
+            "{\"status\":200,\"data\":[{\"id\":\"sched-a\",\"chatGuid\":\"iMessage;-;+15555550100\",\"message\":\"hi\",\"sendAt\":4102444800000,\"status\":\"scheduled\"},"
+            "{\"id\":\"sched-b\",\"chatGuid\":\"iMessage;-;+15555550100\",\"message\":\"old\",\"sendAt\":1,\"status\":\"sent\"}]}"));
+        QCOMPARE(backend.scheduledMessages().size(), 1);
+        QCOMPARE(backend.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("hi"));
+        // Socket: sent / cancelled remove it, updated upserts
+        backend.handleSocketIoPayloadForTest(QByteArrayLiteral("42[\"scheduled-message-sent\",{\"id\":\"sched-a\",\"status\":\"sent\"}]"));
+        QVERIFY(backend.scheduledMessages().isEmpty());
+        backend.handleSocketIoPayloadForTest(QByteArrayLiteral("42[\"scheduled-message-updated\",{\"id\":\"sched-c\",\"chatGuid\":\"iMessage;-;+15555550100\",\"message\":\"later\",\"sendAt\":4102444800000,\"status\":\"scheduled\"}]"));
+        QCOMPARE(backend.scheduledMessages().size(), 1);
+        backend.handleSocketIoPayloadForTest(QByteArrayLiteral("42[\"scheduled-message-cancelled\",{\"id\":\"sched-c\",\"cancelled\":true}]"));
+        QVERIFY(backend.scheduledMessages().isEmpty());
+
+        // Without a relay (demo), a due message is sent locally
+        const int before = backend.messages().size();
+        backend.scheduleMessage(QStringLiteral("Due now"), QDateTime::currentMSecsSinceEpoch() - 1);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.scheduledMessages().isEmpty(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.messages().size() > before, 5000);
+
+        // The pop sound follows the sound setting
+        backend.setNotificationSoundEnabled(true);
+        backend.playPopSound();
+        QCOMPARE(backend.popSoundPlayCountForTest(), 1);
+        backend.setNotificationSoundEnabled(false);
+        backend.playPopSound();
+        QCOMPARE(backend.popSoundPlayCountForTest(), 1);
     }
 
     void testGroupParticipantManagement() {
@@ -6771,7 +6993,11 @@ private slots:
             };
             auto *historyCol = win->findChild<QQuickItem *>(QStringLiteral("historySettingsCol"));
             QVERIFY(historyCol != nullptr);
-            auto *syncNowBtn = win->findChild<QQuickItem *>(QStringLiteral("topSyncBtn"));  // Sync lives in the top bar
+            // No manual Sync button: conversations and contacts sync automatically once a minute
+            QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("topSyncBtn")) == nullptr);
+            // No gear: the BluePill badge is the Settings button
+            QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("topServerConfigBtn")) == nullptr);
+            QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("homeBrandMouse")) != nullptr);
             auto *webUiBtn = findVisual(historyCol, QStringLiteral("settingsWebUiBtn"));
             auto *settingsTitle = win->findChild<QQuickItem *>(QStringLiteral("settingsModalTitle"));
             auto *cfgBadge = win->findChild<QQuickItem *>(QStringLiteral("cfgStatusBadge"));
@@ -6779,7 +7005,6 @@ private slots:
             auto *presetGrid = win->findChild<QQuickItem *>(QStringLiteral("soundPresetGrid"));
             QVERIFY(statusDot != nullptr);
             QVERIFY(serverBtnText != nullptr);
-            QVERIFY(syncNowBtn != nullptr);
             QVERIFY(webUiBtn != nullptr);
             // The relay status isn't printed in the top bar; it's the dot's tooltip
             QVERIFY(win->findChild<QQuickItem *>(QStringLiteral("topStatusPill")) == nullptr);
@@ -7600,6 +7825,19 @@ private slots:
         QCOMPARE(sendBtn->isVisible(), true);
         QVERIFY(sendBtn->width() > 16);
         QVERIFY(fsBtn->x() + fsBtn->width() <= card->width());
+
+        // Its send button attaches the photo to the composer; it does not send it
+        {
+            const int msgsBefore = backend.messages().size();
+            win->setProperty("photoViewerIndex", 1);
+            QMetaObject::invokeMethod(sendBtn, "clicked");
+            QCOMPARE(win->property("showPhotoViewer").toBool(), false);
+            QCOMPARE(win->property("stagedAttachmentPath").toString(), QStringLiteral("/tmp/nonexistent-second.jpg"));
+            QCOMPARE(backend.messages().size(), msgsBefore);
+            QMetaObject::invokeMethod(win, "clearStagedAttachment");
+            QMetaObject::invokeMethod(win, "openPhotoViewer", Q_ARG(QVariant, QVariant::fromValue(items)), Q_ARG(QVariant, 0));
+            QCoreApplication::processEvents();
+        }
         QVERIFY(fullImg->property("source").toUrl().toString().contains(QStringLiteral("att-view-1")));
 
         // Panning MouseArea must sit on photoCanvasArea (parent of fullPhotoImage), not inside fullPhotoImage
@@ -13277,6 +13515,492 @@ private slots:
         QCOMPARE(getContactCount, getsBeforeErr);
     }
 
+    void testTypingIndicatorEventsAndUiPolish() {
+        Backend backend(false);
+        backend.loadDemoData();
+        QVERIFY(!backend.chats().isEmpty());
+        const QString guid = backend.chats().first().toMap().value(QStringLiteral("guid")).toString();
+        QSignalSpy typingSpy(&backend, &Backend::typingChanged);
+
+        // Relay socket event → the row shows the typing bubble
+        const QByteArray started = "42" + QJsonDocument(QJsonArray{QStringLiteral("typing-indicator"),
+            QJsonObject{{QStringLiteral("display"), true}, {QStringLiteral("guid"), guid}}}).toJson(QJsonDocument::Compact);
+        backend.handleSocketIoPayloadForTest(started);
+        QVERIFY(backend.isChatTyping(guid));
+        QVERIFY(backend.typingChatGuids().contains(backend.resolveCanonicalChatGuid(guid)));
+        QCOMPARE(typingSpy.count(), 1);
+
+        // Repeats don't re-notify; "stopped" clears it
+        backend.handleSocketIoPayloadForTest(started);
+        QCOMPARE(typingSpy.count(), 1);
+        backend.handleTypingIndicatorForTest(guid, false);
+        QVERIFY(!backend.isChatTyping(guid));
+        QCOMPARE(typingSpy.count(), 2);
+
+        // An incoming message ends the typing bubble too
+        backend.handleTypingIndicatorForTest(guid, true);
+        QVERIFY(backend.isChatTyping(guid));
+        const QByteArray incoming = "42" + QJsonDocument(QJsonArray{QStringLiteral("new-message"),
+            QJsonObject{{QStringLiteral("guid"), QStringLiteral("typing-test-msg")},
+                        {QStringLiteral("text"), QStringLiteral("hi")},
+                        {QStringLiteral("isFromMe"), false},
+                        {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                        {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), guid}}}}}}).toJson(QJsonDocument::Compact);
+        backend.handleSocketIoPayloadForTest(incoming);
+        QVERIFY(!backend.isChatTyping(guid));
+
+        // A typing bubble stored under a chat that later merges into another row stays visible there
+        backend.handleTypingIndicatorForTest(QStringLiteral("SMS;-;merge-a"), true);
+        backend.addChatAliasForTest(QStringLiteral("SMS;-;merge-a"), QStringLiteral("iMessage;-;merge-b"));
+        QVERIFY(backend.isChatTyping(QStringLiteral("iMessage;-;merge-b")));
+        backend.handleTypingIndicatorForTest(QStringLiteral("iMessage;-;merge-b"), false);
+        QVERIFY(!backend.isChatTyping(QStringLiteral("iMessage;-;merge-b")));
+        QVERIFY(!backend.isChatTyping(QStringLiteral("SMS;-;merge-a")));
+
+        // Composer typing in demo mode never hits the network and is safe to call
+        backend.notifyComposerTyping(guid, true);
+        backend.notifyComposerTyping(guid, false);
+        backend.stopComposerTyping();
+
+        QFile qmlFile(QStringLiteral(":/Main.qml"));
+        QVERIFY(qmlFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString qml = QString::fromUtf8(qmlFile.readAll());
+        // Service badge gone from the sidebar; typing bubble in its place and in the timeline
+        QVERIFY(!qml.contains(QStringLiteral("id: srvLabel")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"rowTypingIndicator\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"timelineTypingIndicator\"")));
+        QVERIFY(qml.contains(QStringLiteral("backend.notifyComposerTyping(")));
+        // Drafts and captions the app puts back are never announced as typing: they all go
+        // through setComposerTextQuietly(), not a plain assignment
+        QVERIFY(qml.contains(QStringLiteral("!root.quietComposerChange")));
+        static const QRegularExpression directRestore(QStringLiteral(
+            "composerInput\\.text\\s*=\\s*(savedDraft|unsentCaption|cap\\b|item\\.text|text \\|\\||root\\.pre|wasEdit)"));
+        QVERIFY2(!directRestore.match(qml).hasMatch(), qPrintable(directRestore.match(qml).captured(0)));
+        // Sync button and gear removed; bell drawn in the theme color
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"topSyncBtn\"")));
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"topServerConfigBtn\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"topNotifIcon\"")));
+        // "+" menu picks files; drops are accepted; contact card has a share menu
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerPickFilesBtn\"")));
+        // "+" menu order: Photos, Files, Send Later; effects open by holding or right-clicking Send
+        {
+            const qsizetype photosAt = qml.indexOf(QStringLiteral("objectName: \"icloudPhotosBtn\""));
+            const qsizetype filesAt = qml.indexOf(QStringLiteral("objectName: \"composerPickFilesBtn\""));
+            const qsizetype laterAt = qml.indexOf(QStringLiteral("objectName: \"composerScheduleBtn\""));
+            QVERIFY(photosAt >= 0 && filesAt >= 0 && laterAt >= 0);
+            QVERIFY(photosAt < filesAt && filesAt < laterAt);
+        }
+        QVERIFY(!qml.contains(QStringLiteral("Paste Image (Ctrl+V)")));
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"sendOptionsPopout\"")));
+        QVERIFY(qml.contains(QStringLiteral("pressAndHoldInterval: 2000")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerScheduledOutline\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"scheduledMessageBubble\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerWaveformIcon\"")));
+        // The composer's Send draws the same arrow icon as the photo viewer's ↑
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"composerSendGlyph\"")));
+        QVERIFY(qml.contains(QStringLiteral("PathSvg { path: root.editTargetGuid !== \"\" ? root.icons.check : root.icons.arrowUp }")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"conversationDropArea\"")));
+        // Plain text drags pass through, and drops are off under modals
+        QVERIFY(qml.contains(QStringLiteral("if (droppedUrls(drag).length === 0) { drag.accepted = false; return }")));
+        QVERIFY(qml.contains(QStringLiteral("enabled: backend.selectedChatGuid.length > 0 && !root._blockingModalOrPopupOpen")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"contactShareBtn\"")));
+        QVERIFY(!qml.contains(QStringLiteral("\"🎙 Voice Memo\"")));
+        QFile typingQml(QStringLiteral(":/TypingIndicator.qml"));
+        QVERIFY(typingQml.exists());
+    }
+
+    void testContactVCardAndDroppedLocalFiles() {
+        Backend backend(false);
+        backend.loadDemoData();
+        const QString card = backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("Jane Doe, Jr."));
+        QVERIFY(card.startsWith(QStringLiteral("BEGIN:VCARD\r\nVERSION:3.0\r\n")));
+        QVERIFY(card.contains(QStringLiteral("FN:Jane Doe\\, Jr.\r\n")));
+        QVERIFY(card.contains(QStringLiteral("TEL:+15555550100\r\n")));
+        QVERIFY(card.trimmed().endsWith(QStringLiteral("END:VCARD")));
+        // vCard special characters are escaped (RFC 2426: backslash, comma, semicolon)
+        const QString escCard = backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("A;B\\C"));
+        QVERIFY(escCard.contains(QStringLiteral("FN:A\\;B\\\\C")));
+        // Line breaks (CRLF, LF or a bare CR) can't start a new vCard property
+        const QString crCard = backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("Ann\rNOTE:injected"));
+        QVERIFY(crCard.contains(QStringLiteral("FN:Ann\\nNOTE:injected\r\n")));
+        QVERIFY(!crCard.contains(QStringLiteral("\nNOTE:injected")));
+        const QString emailCard = backend.contactVCard(QStringLiteral("user@example.com"), QString());
+        QVERIFY(emailCard.contains(QStringLiteral("EMAIL:user@example.com\r\n")));
+
+        const QString vcfPath = backend.writeContactVCardFile(QStringLiteral("+15555550100"), QStringLiteral("Jane Doe"));
+        QVERIFY(vcfPath.endsWith(QStringLiteral("Jane Doe.vcf")));
+        // Names that would make a hidden file or "."/".." become a plain one
+        const QString dotPath = backend.writeContactVCardFile(QStringLiteral("+15555550100"), QStringLiteral(".."));
+        QVERIFY(dotPath.endsWith(QStringLiteral("/Contact.vcf")));
+        QFile::remove(dotPath);
+        const QString winPath = backend.writeContactVCardFile(QStringLiteral("+15555550100"), QStringLiteral("a*b?c\"<d>|e"));
+        QVERIFY(winPath.endsWith(QStringLiteral("/a_b_c_d_e.vcf")));
+        QFile::remove(winPath);
+        QFile vcf(vcfPath);
+        QVERIFY(vcf.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(vcf.readAll()), backend.contactVCard(QStringLiteral("+15555550100"), QStringLiteral("Jane Doe")));
+        vcf.close();
+        QFile::remove(vcfPath);
+
+        // Local files dropped in resolve immediately; non-file, non-web schemes are ignored
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString local = dir.filePath(QStringLiteral("photo.png"));
+        QFile f(local);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("x");
+        f.close();
+        QSignalSpy readySpy(&backend, &Backend::droppedAttachmentReady);
+        backend.importDroppedUrls({QUrl::fromLocalFile(local).toString(), QStringLiteral("javascript:alert(1)"),
+                                   QUrl::fromLocalFile(dir.filePath(QStringLiteral("missing.png"))).toString()},
+                                  QStringLiteral("chat-1"));
+        QCOMPARE(readySpy.count(), 1);
+        QCOMPARE(readySpy.first().at(0).toString(), local);
+        QCOMPARE(readySpy.first().at(1).toString(), QStringLiteral("chat-1"));
+    }
+
+    void testDroppedWebUrlsStreamToPrivateCache() {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        ScopedTestHome testHome(home.path());
+
+        // A tiny web server: an image, a web page, and a file that claims to be too big
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QStringList cookieHeaders;
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock]() {
+                    const QByteArray req = sock->readAll();
+                    for (const QByteArray &h : req.split('\n'))
+                        if (h.trimmed().toLower().startsWith("cookie:")) cookieHeaders << QString::fromUtf8(h.trimmed());
+                    const QByteArray line = req.split('\n').value(0);
+                    QByteArray head, body;
+                    if (line.contains("/pic")) {
+                        body = png;
+                        head = "HTTP/1.1 200 OK\r\nContent-Type: IMAGE/PNG\r\nSet-Cookie: track=1\r\nContent-Length: " + QByteArray::number(body.size());
+                    } else if (line.contains("/page")) {
+                        body = "<html></html>";
+                        head = "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\nContent-Length: " + QByteArray::number(body.size());
+                    } else {
+                        head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 209715200";
+                    }
+                    sock->write(head + "\r\nConnection: close\r\n\r\n" + body);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+        const QString base = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+
+        Backend backend(false);
+        QSignalSpy ready(&backend, &Backend::droppedAttachmentReady);
+        QSignalSpy toasts(&backend, &Backend::toastMessage);
+        backend.importDroppedUrls({base + QStringLiteral("/pic"), base + QStringLiteral("/pic")}, QStringLiteral("chat-1"));
+        QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 5000);
+        const QString saved = ready.first().at(0).toString();
+        const QString dropsRoot = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/drops/");
+        QVERIFY2(saved.startsWith(dropsRoot), qPrintable(saved));  // per-user cache, not /tmp
+        QVERIFY(saved.endsWith(QStringLiteral("/pic.png")));         // suffix from the (upper-case) type
+        QFile savedFile(saved);
+        QVERIFY(savedFile.open(QIODevice::ReadOnly));
+        QCOMPARE(savedFile.readAll(), png);
+        savedFile.close();
+#ifndef Q_OS_WIN
+        QCOMPARE(QFile::permissions(saved) & (QFileDevice::ReadGroup | QFileDevice::ReadOther | QFileDevice::WriteGroup | QFileDevice::WriteOther),
+                 QFileDevice::Permissions());
+#endif
+        // No cookie came back even though the site set one
+        backend.importDroppedUrls({base + QStringLiteral("/pic?again")}, QStringLiteral("chat-1"));
+        QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 2, 5000);
+        QVERIFY2(cookieHeaders.isEmpty(), qPrintable(cookieHeaders.join(QLatin1Char(','))));
+
+        // A web page (any case) and an over-size file are refused, and leave nothing behind
+        const int foldersBefore = QDir(dropsRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size();
+        toasts.clear();
+        backend.importDroppedUrls({base + QStringLiteral("/page"), base + QStringLiteral("/big")}, QStringLiteral("chat-1"));
+        QTRY_COMPARE_WITH_TIMEOUT(toasts.count(), 2, 5000);
+        QStringList messages;
+        for (const QVariantList &args : toasts) messages << args.first().toString();
+        QVERIFY2(messages.join(QLatin1Char('|')).contains(QStringLiteral("web page")), qPrintable(messages.join(QLatin1Char('|'))));
+        QVERIFY2(messages.join(QLatin1Char('|')).contains(QStringLiteral("over 100 MB")), qPrintable(messages.join(QLatin1Char('|'))));
+        QCOMPARE(ready.count(), 2);
+        QCOMPARE(QDir(dropsRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), foldersBefore);
+    }
+
+    void testScheduleRelayFailuresRollBack() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        const QByteArray prevUrl = qgetenv("BLUEBUBBLES_URL");
+        const QByteArray prevPass = qgetenv("BLUEBUBBLES_PASSWORD");
+        struct EnvGuard {
+            QByteArray url, pass;
+            ~EnvGuard() {
+                if (url.isEmpty()) qunsetenv("BLUEBUBBLES_URL"); else qputenv("BLUEBUBBLES_URL", url);
+                if (pass.isEmpty()) qunsetenv("BLUEBUBBLES_PASSWORD"); else qputenv("BLUEBUBBLES_PASSWORD", pass);
+            }
+        } envGuard{prevUrl, prevPass};
+
+        // Relay stub: schedule POSTs fail when the text says so; DELETEs fail; everything else is empty
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QList<QJsonObject> posted;
+        int deletes = 0;
+        QHash<QTcpSocket *, QByteArray> pending;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    QByteArray &buf = pending[sock];
+                    buf += sock->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n'))
+                        if (h.trimmed().toLower().startsWith("content-length:")) contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray req = pending.take(sock);
+                    const QByteArray line = req.split('\n').value(0).trimmed();
+                    QByteArray status = "200 OK";
+                    QByteArray body = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+                    if (line.startsWith("POST") && line.contains("/api/v1/message/schedule")) {
+                        const QJsonObject obj = QJsonDocument::fromJson(req.mid(hdrEnd + 4)).object();
+                        posted << obj;
+                        if (obj.value(QStringLiteral("message")).toString().contains(QStringLiteral("fail"))) {
+                            status = "500 Internal Server Error";
+                            body = "{\"status\":500,\"error\":\"nope\"}";
+                        }
+                    } else if (line.startsWith("DELETE") && line.contains("/api/v1/message/schedule/")) {
+                        ++deletes;
+                        status = "500 Internal Server Error";
+                        body = "{\"status\":500,\"error\":\"nope\"}";
+                    }
+                    sock->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                                + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+        qputenv("BLUEBUBBLES_URL", QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()).toUtf8());
+        qputenv("BLUEBUBBLES_PASSWORD", QByteArrayLiteral("test-pass"));
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_sched_fail.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_sched_fail.json")));
+        const QString chat = QStringLiteral("iMessage;-;+15555550100");
+        b.selectChat(chat);
+        QSignalSpy toasts(&b, &Backend::toastMessage);
+        QSignalSpy failed(&b, &Backend::scheduledMessageFailed);
+        const qint64 later = QDateTime::currentMSecsSinceEpoch() + 3600000;
+
+        // Accepted: the effect and reply ride along, the GUID is the one sends use, and a
+        // background fetch that lands while the POST is in flight doesn't wipe it
+        b.scheduleMessage(QStringLiteral("See you at 6"), later, QString(), QStringLiteral("com.apple.MobileSMS.expressivesend.loud"), QStringLiteral("msg-reply-1"));
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        const QString okId = b.scheduledMessages().first().toMap().value(QStringLiteral("id")).toString();
+        b.applyScheduledMessagesResponseForTest(QByteArrayLiteral("{\"status\":200,\"data\":[]}"));
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(posted.size(), 1, 3000);
+        QCOMPARE(posted.first().value(QStringLiteral("chatGuid")).toString(), b.resolveActiveSendChatGuidForTest(chat));
+        QCOMPARE(posted.first().value(QStringLiteral("effectId")).toString(), QStringLiteral("com.apple.MobileSMS.expressivesend.loud"));
+        QCOMPARE(posted.first().value(QStringLiteral("selectedMessageGuid")).toString(), QStringLiteral("msg-reply-1"));
+        QTest::qWait(100);
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        QVERIFY(failed.isEmpty());
+
+        // Rejected new schedule: removed, with a toast and its text handed back
+        b.scheduleMessage(QStringLiteral("please fail"), later);
+        QCOMPARE(b.scheduledMessages().size(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 3000);
+        QCOMPARE(failed.first().at(1).toString(), QStringLiteral("please fail"));
+        QCOMPARE(b.scheduledMessages().size(), 1);
+        bool sawToast = false;
+        for (const QVariantList &args : toasts) sawToast |= args.first().toString().contains(QStringLiteral("Couldn't schedule"));
+        QVERIFY(sawToast);
+
+        // Rejected edit: back to what the relay still has
+        b.scheduleMessage(QStringLiteral("edit that will fail"), later + 60000, okId);
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 2, 3000);
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("text")).toString(), QStringLiteral("See you at 6"));
+        QCOMPARE(b.scheduledMessages().first().toMap().value(QStringLiteral("sendAtMs")).toLongLong(), later);
+
+        // Rejected cancel: it comes back; while in flight a fetch can't resurrect it early
+        b.cancelScheduledMessage(okId);
+        QVERIFY(b.scheduledMessages().isEmpty());
+        b.applyScheduledMessagesResponseForTest(QStringLiteral(
+            "{\"status\":200,\"data\":[{\"id\":\"%1\",\"chatGuid\":\"%2\",\"message\":\"See you at 6\",\"sendAt\":%3,\"status\":\"scheduled\"}]}")
+            .arg(okId, chat).arg(later).toUtf8());
+        QVERIFY(b.scheduledMessages().isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(deletes, 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.scheduledMessages().size(), 1, 3000);
+        sawToast = false;
+        for (const QVariantList &args : toasts) sawToast |= args.first().toString().contains(QStringLiteral("Couldn't cancel"));
+        QVERIFY(sawToast);
+    }
+
+    void testTypingStopWaitsForItsStart() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        const QByteArray prevUrl = qgetenv("BLUEBUBBLES_URL");
+        const QByteArray prevPass = qgetenv("BLUEBUBBLES_PASSWORD");
+        struct EnvGuard {
+            QByteArray url, pass;
+            ~EnvGuard() {
+                if (url.isEmpty()) qunsetenv("BLUEBUBBLES_URL"); else qputenv("BLUEBUBBLES_URL", url);
+                if (pass.isEmpty()) qunsetenv("BLUEBUBBLES_PASSWORD"); else qputenv("BLUEBUBBLES_PASSWORD", pass);
+            }
+        } envGuard{prevUrl, prevPass};
+
+        // Relay stub that answers typing POSTs slowly; it logs typing requests as they arrive
+        // and when the POST is answered
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        QStringList log;
+        QHash<QTcpSocket *, QByteArray> pending;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    QByteArray &buf = pending[sock];
+                    buf += sock->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n'))
+                        if (h.trimmed().toLower().startsWith("content-length:")) contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray req = pending.take(sock);
+                    const QByteArray line = req.split('\n').value(0).trimmed();
+                    const QByteArray body = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+                    auto answer = [sock, body]() {
+                        sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                    + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                        sock->flush();
+                        sock->disconnectFromHost();
+                    };
+                    const bool typing = line.contains("/typing");
+                    if (typing) log << QString::fromLatin1(line.left(line.indexOf(' ')));
+                    if (typing && line.startsWith("POST")) {
+                        QTimer::singleShot(400, sock, [&log, answer]() { log << QStringLiteral("POST answered"); answer(); });
+                        return;
+                    }
+                    answer();
+                });
+            }
+        });
+        qputenv("BLUEBUBBLES_URL", QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()).toUtf8());
+        qputenv("BLUEBUBBLES_PASSWORD", QByteArrayLiteral("test-pass"));
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_typing_order.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_typing_order.json")));
+        const QString chat = QStringLiteral("iMessage;-;+15555550100");
+
+        // Type, then clear the composer at once: the stop goes out only after the start is answered
+        b.notifyComposerTyping(chat, true);
+        b.notifyComposerTyping(chat, false);
+        QTRY_COMPARE_WITH_TIMEOUT(log.size(), 3, 5000);
+        QCOMPARE(log, (QStringList{QStringLiteral("POST"), QStringLiteral("POST answered"), QStringLiteral("DELETE")}));
+
+        // While one request is in flight, only the newest queued state for the chat is sent
+        QTest::qWait(300);  // let the DELETE above finish first
+        log.clear();
+        b.notifyComposerTyping(chat, true);   // in flight
+        b.notifyComposerTyping(chat, false);  // queued...
+        b.notifyComposerTyping(chat, true);   // ...replaced by this start
+        QTRY_COMPARE_WITH_TIMEOUT(log.size(), 4, 5000);
+        QTest::qWait(600);
+        QCOMPARE(log, (QStringList{QStringLiteral("POST"), QStringLiteral("POST answered"), QStringLiteral("POST"), QStringLiteral("POST answered")}));
+        b.stopComposerTyping();
+        QTRY_COMPARE_WITH_TIMEOUT(log.size(), 5, 5000);
+        QCOMPARE(log.last(), QStringLiteral("DELETE"));
+    }
+
+    void testTypingFollowsSiblingMerge() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_typing_merge.json")));
+        const QString staleGuid = QStringLiteral("RCS;+;chat111111111111111111");
+        const QString activeGuid = QStringLiteral("RCS;+;chat222222222222222222");
+        const QString ogid = QStringLiteral("31443445000000000000000000000001");
+        auto chat = [&](const QString &guid, const QString &ident, int rowId) {
+            return QJsonObject{{QStringLiteral("guid"), guid}, {QStringLiteral("chatIdentifier"), ident},
+                               {QStringLiteral("displayName"), QStringLiteral("Weekend Hike Crew")}, {QStringLiteral("style"), 43},
+                               {QStringLiteral("originalGroupId"), ogid}, {QStringLiteral("originalROWID"), rowId}};
+        };
+        b.ingestChatsMetadataForTest(QJsonArray{chat(activeGuid, QStringLiteral("chat222222222222222222"), 4050)});
+        b.selectChat(activeGuid);
+        const QString selectedBefore = b.selectedChatGuid();
+
+        Theme theme;
+        Translator translator;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &b);
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("i18n"), &translator);
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *indicator = engine.rootObjects().first()->findChild<QQuickItem *>(QStringLiteral("timelineTypingIndicator"));
+        QVERIFY(indicator && indicator->parentItem());
+        QQuickItem *typingRow = indicator->parentItem();  // shown while the open conversation is typing
+
+        // Typing arrives under a sibling the client doesn't know yet: not this conversation (yet)
+        b.handleTypingIndicatorForTest(staleGuid, true);
+        QVERIFY(!typingRow->property("visible").toBool());
+        QSignalSpy typingSpy(&b, &Backend::typingChanged);
+        // ...then the sibling merges into the open conversation
+        b.ingestChatsMetadataForTest(QJsonArray{chat(staleGuid, QStringLiteral("chat111111111111111111"), 3882),
+                                                chat(activeGuid, QStringLiteral("chat222222222222222222"), 4050)});
+        QVERIFY(b.isSameConversation(staleGuid, activeGuid));
+        QCOMPARE(b.selectedChatGuid(), selectedBefore);
+        QVERIFY(typingSpy.count() >= 1);
+        QVERIFY(b.isChatTyping(b.selectedChatGuid()));
+        // The timeline's typing bubble appears without another typing event
+        QVERIFY(typingRow->property("visible").toBool());
+
+        // A repeat start under the merged row re-keys the entry, which is a change; a plain repeat isn't
+        typingSpy.clear();
+        b.handleTypingIndicatorForTest(b.selectedChatGuid(), true);
+        QCOMPARE(typingSpy.count(), 1);
+        QVERIFY(b.typingChatGuids().contains(b.selectedChatGuid()));
+        b.handleTypingIndicatorForTest(b.selectedChatGuid(), true);
+        QCOMPARE(typingSpy.count(), 1);
+        b.handleTypingIndicatorForTest(staleGuid, false);
+        QVERIFY(!b.isChatTyping(b.selectedChatGuid()));
+        QCOMPARE(typingSpy.count(), 2);
+    }
+
+    void testDemoBackgroundSendKeepsHistory() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        ScopedTestHome testHome(tempDir.path());
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_demo_bg.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_demo_bg.json")));
+        b.loadDemoData();
+        QVERIFY(b.chats().size() >= 2);
+        const QString first = b.chats().first().toMap().value(QStringLiteral("guid")).toString();
+        b.selectChat(first);
+        // A message that goes out to a chat with no demo history while another chat is open
+        // (as a due Send Later message does) is still there when that chat is opened
+        QString other;
+        for (const QVariant &v : b.chats()) {
+            const QString g = v.toMap().value(QStringLiteral("guid")).toString();
+            if (g != b.selectedChatGuid()) { other = g; break; }
+        }
+        QVERIFY(!other.isEmpty());
+        b.sendMessage(other, QStringLiteral("sent in the background"));
+        b.selectChat(other);
+        bool found = false;
+        for (const QVariant &v : b.messages()) found |= v.toMap().value(QStringLiteral("text")).toString() == QStringLiteral("sent in the background");
+        QVERIFY(found);
+    }
+
     void testTogglePinChatPostsToServerAndRollsBackOnError() {
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());
@@ -13685,7 +14409,7 @@ private slots:
             QCOMPARE(noRelayRejSpy.first().at(2).toString(), QStringLiteral("Keep draft"));
         }
 
-        // 5. QML checks for firstRunOnboardingModal, chatServiceSymbolBadge, upper-corner reactionPillItem, right-click actionBar, and multi-image stagedAttachmentBar
+        // 5. QML checks for firstRunOnboardingModal, rowTypingIndicator (no service badge), upper-corner reactionPillItem, right-click actionBar, and multi-image stagedAttachmentBar
         Backend bQml(false);
         bQml.setConfigFilePath(tempDir.filePath(QStringLiteral("config_qml.json")));
         bQml.setStateFilePath(tempDir.filePath(QStringLiteral("state_qml.json")));
@@ -13718,9 +14442,9 @@ private slots:
         QQuickItem *onboardingModal = win->findChild<QQuickItem *>(QStringLiteral("firstRunOnboardingModal"));
         QVERIFY(onboardingModal != nullptr);
 
-        // 5b. chatServiceSymbolBadge exists in sidebar chat delegates
-        QQuickItem *serviceBadge = findVisual(win->contentItem(), QStringLiteral("chatServiceSymbolBadge"));
-        QVERIFY(serviceBadge != nullptr);
+        // 5b. Sidebar rows show a typing bubble slot instead of an always-on service badge
+        QVERIFY(findVisual(win->contentItem(), QStringLiteral("chatServiceSymbolBadge")) == nullptr);
+        QVERIFY(findVisual(win->contentItem(), QStringLiteral("rowTypingIndicator")) != nullptr);
 
         // 5c. Right-click actionBar (no hover open)
         QVERIFY(!bQml.messages().isEmpty());
@@ -13819,7 +14543,8 @@ private slots:
         QVERIFY(qmlFile.open(QIODevice::ReadOnly | QIODevice::Text));
         const QString qml = QString::fromUtf8(qmlFile.readAll());
         QVERIFY(qml.contains(QStringLiteral("objectName: \"firstRunOnboardingModal\"")));
-        QVERIFY(qml.contains(QStringLiteral("objectName: \"chatServiceSymbolBadge\"")));
+        QVERIFY(!qml.contains(QStringLiteral("objectName: \"chatServiceSymbolBadge\"")));
+        QVERIFY(qml.contains(QStringLiteral("objectName: \"rowTypingIndicator\"")));
         QVERIFY(qml.contains(QStringLiteral("anchors.top: bubbleRect.top")));
         QVERIFY(qml.contains(QStringLiteral("objectName: \"reactionPillItem\"")));
     }

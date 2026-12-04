@@ -11,6 +11,8 @@
 #include <QDateTime>
 #include <QGuiApplication>
 #include <QDesktopServices>
+#include <QFileDialog>
+#include <QMimeDatabase>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -894,7 +896,34 @@ Backend::Backend(bool autoStart, QObject *parent) : QObject(parent), m_autoStart
     });
 
     connect(&m_contactsRefreshTimer, &QTimer::timeout, this, &Backend::fetchContactsRemote);
-    m_contactsRefreshTimer.setInterval(180000); // 3 minutes
+    m_contactsRefreshTimer.setInterval(60000); // contacts sync automatically once a minute
+
+    // Conversations re-sync automatically once a minute (replaces the manual top-bar Sync button);
+    // the 2.5 s delta poll and socket events cover new messages in between.
+    connect(&m_autoSyncTimer, &QTimer::timeout, this, &Backend::backgroundSync);
+    m_autoSyncTimer.setInterval(60000);
+
+    // Without a relay (demo), Send Later messages are sent from here when due
+    m_scheduleDispatchTimer.setInterval(2000);
+    connect(&m_scheduleDispatchTimer, &QTimer::timeout, this, &Backend::dispatchDueLocalScheduledMessages);
+
+    // Remote typing bubbles expire on their own if a "stopped-typing" event never arrives
+    m_typingExpiryTimer.setInterval(1000);
+    connect(&m_typingExpiryTimer, &QTimer::timeout, this, [this]() {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        bool changed = false;
+        for (auto it = m_typingExpiry.begin(); it != m_typingExpiry.end();) {
+            if (it.value() <= now) { it = m_typingExpiry.erase(it); changed = true; }
+            else ++it;
+        }
+        if (m_typingExpiry.isEmpty()) m_typingExpiryTimer.stop();
+        if (changed) emit typingChanged();
+    });
+
+    // Stop showing our own typing bubble after a few seconds without keystrokes
+    m_outgoingTypingIdleTimer.setSingleShot(true);
+    m_outgoingTypingIdleTimer.setInterval(5000);
+    connect(&m_outgoingTypingIdleTimer, &QTimer::timeout, this, &Backend::stopComposerTyping);
 
     connect(&m_pollTimer, &QTimer::timeout, this, &Backend::pollDelta);
     m_pollTimer.setInterval(2500);
@@ -1014,6 +1043,7 @@ Backend::Backend(bool autoStart, QObject *parent) : QObject(parent), m_autoStart
         m_pollTimer.start();
         m_relativeTimeTimer.start();
         m_contactsRefreshTimer.start();
+        m_autoSyncTimer.start();
         if (cloudLoggedIn() && m_autoUpdateCheckEnabled) {
             m_cloudUpdateTimer.start();
             QTimer::singleShot(6000, this, [this]() {
@@ -2647,6 +2677,7 @@ void Backend::checkServerAndLoad() {
         if (!m_pollTimer.isActive()) m_pollTimer.start();
         if (!m_relativeTimeTimer.isActive()) m_relativeTimeTimer.start();
         if (!m_contactsRefreshTimer.isActive()) m_contactsRefreshTimer.start();
+        if (!m_autoSyncTimer.isActive()) m_autoSyncTimer.start();
         if (m_autoStart && cloudLoggedIn() && m_autoUpdateCheckEnabled) {
             if (!m_cloudUpdateTimer.isActive()) m_cloudUpdateTimer.start();
             if (!m_initialCloudUpdateChecked) {
@@ -6742,6 +6773,12 @@ void Backend::handleSocketIoPayload(const QByteArray &rawPayload) {
             if (eventName == QStringLiteral("new-message") || eventName == QStringLiteral("updated-message")) {
                 if (eventData.isObject()) {
                     const QJsonObject msgObj = eventData.toObject();
+                    if (eventName == QStringLiteral("new-message") && !msgObj.value(QStringLiteral("isFromMe")).toBool()) {
+                        const QJsonArray mc = msgObj.value(QStringLiteral("chats")).toArray();
+                        if (!mc.isEmpty()) {
+                            applyRemoteTyping(mc.first().toObject().value(QStringLiteral("guid")).toString(), false);
+                        }
+                    }
                     const QString msgGuid = msgObj.value(QStringLiteral("guid")).toString().trimmed();
                     const bool isDeletedOrRetracted = (eventName == QStringLiteral("updated-message")) && isMessageDeletedOrRetracted(msgObj);
                     if (!msgGuid.isEmpty() &&
@@ -6802,6 +6839,25 @@ void Backend::handleSocketIoPayload(const QByteArray &rawPayload) {
                     removeChatFromCacheByGuid(delChatGuid);
                 }
                 shouldTriggerUnreadCheck = true;
+            } else if (eventName == QStringLiteral("scheduled-message-updated")) {
+                if (eventData.isObject()) {
+                    const QVariantMap raw = eventData.toObject().toVariantMap();
+                    if (raw.value(QStringLiteral("status"), QStringLiteral("scheduled")).toString() == QStringLiteral("scheduled"))
+                        upsertScheduledMessage(raw);
+                }
+            } else if (eventName == QStringLiteral("scheduled-message-sent") ||
+                       eventName == QStringLiteral("scheduled-message-cancelled")) {
+                if (eventData.isObject()) {
+                    const QJsonObject o = eventData.toObject();
+                    removeScheduledMessage(o.value(QStringLiteral("id")).toString(o.value(QStringLiteral("scheduleId")).toString()));
+                }
+                if (eventName == QStringLiteral("scheduled-message-sent")) shouldTriggerDeltaPoll = true;
+            } else if (eventName == QStringLiteral("typing-indicator")) {
+                if (eventData.isObject()) {
+                    const QJsonObject t = eventData.toObject();
+                    applyRemoteTyping(t.value(QStringLiteral("guid")).toString(),
+                                      t.value(QStringLiteral("display")).toBool());
+                }
             } else if (eventName == QStringLiteral("message-send-error")) {
                 if (eventData.isObject()) {
                     QJsonObject errObj = eventData.toObject();
@@ -6932,6 +6988,7 @@ void Backend::refreshAll() {
     }
     fetchUnreadStateFromServer();
     fetchMacPins();
+    fetchScheduledMessages();
     startSocketIoClient();
     // Defer heavy macOS AddressBook contact export so it never blocks BlueBubbles's
     // single-threaded Node.js event loop during initial startup/sync
@@ -8439,6 +8496,8 @@ void Backend::unifySiblingChats(bool *selectedMigrated, bool *chatsMerged) {
 
     if (chatsMerged && *chatsMerged) {
         m_chats = mergedList;
+        // A typing bubble stored under a chat that just merged now belongs to another row
+        if (!m_typingExpiry.isEmpty()) emit typingChanged();
     } else if (mergedList.size() == m_chats.size()) {
         m_chats = mergedList;
     }
@@ -9623,6 +9682,9 @@ void Backend::selectChat(const QString &chatGuid) {
         return;
     }
     const QString resolvedGuid = resolveCanonicalChatGuid(chatGuid);
+    if (!m_outgoingTypingChatGuid.isEmpty() && m_outgoingTypingChatGuid != resolvedGuid) {
+        stopComposerTyping();  // leaving a chat mid-draft clears our typing bubble there
+    }
     m_stayOnHomePage = false;
     m_selectedChatGuid = resolvedGuid;
     m_unreadOverrides.remove(resolvedGuid);
@@ -10015,6 +10077,123 @@ QVariantMap Backend::contactDetails(const QString &address) const {
 void Backend::syncContactsNow() {
     emit toastMessage(QStringLiteral("↻ Syncing contacts..."));
     fetchContactsRemote();
+}
+
+void Backend::backgroundSync() {
+    // Quiet periodic refresh of conversation metadata, unread state and pins (no toasts, no
+    // iCloud refetch); contacts are on their own once-a-minute timer.
+    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    if (!m_connected) return;  // the reconnect path does a full refreshAll()
+    fetchChatsMetadata();
+    fetchUnreadStateFromServer();
+    fetchMacPins();
+    fetchScheduledMessages();
+}
+
+// The sidebar row a chat GUID belongs to now. The helper reports the service-specific GUID,
+// and chats can merge after a typing event was stored, so stored keys go through this too.
+QString Backend::typingChatKey(const QString &chatGuid) const {
+    const QString raw = chatGuid.trimmed();
+    QString canonical = resolveCanonicalChatGuid(raw);
+    for (const ChatEntry &c : std::as_const(m_chats)) {
+        if (c.guid == canonical) break;
+        if (c.siblingGuids.contains(raw) || c.siblingGuids.contains(canonical)) { canonical = c.guid; break; }
+    }
+    return canonical;
+}
+
+bool Backend::isChatTyping(const QString &chatGuid) const {
+    if (chatGuid.trimmed().isEmpty() || m_typingExpiry.isEmpty()) return false;
+    const QString key = typingChatKey(chatGuid);
+    if (m_typingExpiry.contains(key)) return true;
+    for (auto it = m_typingExpiry.cbegin(); it != m_typingExpiry.cend(); ++it)
+        if (typingChatKey(it.key()) == key) return true;
+    return false;
+}
+
+void Backend::applyRemoteTyping(const QString &chatGuid, bool display) {
+    if (chatGuid.trimmed().isEmpty()) return;
+    const QString canonical = typingChatKey(chatGuid);
+    // Drop entries stored under a GUID that has since merged into this row
+    const bool hadCanonical = m_typingExpiry.contains(canonical);
+    bool removedOther = false;
+    for (auto it = m_typingExpiry.begin(); it != m_typingExpiry.end();) {
+        if (typingChatKey(it.key()) == canonical) {
+            removedOther |= it.key() != canonical;
+            it = m_typingExpiry.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    bool changed = hadCanonical || removedOther;
+    if (display) {
+        // iMessage clears an idle typing bubble after roughly a minute.
+        // Re-keying an entry under its merged row counts as a change, a plain repeat doesn't.
+        changed = !hadCanonical || removedOther;
+        m_typingExpiry.insert(canonical, QDateTime::currentMSecsSinceEpoch() + 60000);
+        if (!m_typingExpiryTimer.isActive()) m_typingExpiryTimer.start();
+    }
+    if (changed) emit typingChanged();
+}
+
+void Backend::sendTypingState(const QString &chatGuid, bool typing) {
+    if (chatGuid.isEmpty() || m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    const QString sendGuid = resolveActiveSendChatGuid(resolveCanonicalChatGuid(chatGuid));
+    if (sendGuid.isEmpty()) return;
+    // Only the newest state per chat matters, so a queued request for the same chat is replaced
+    for (int i = 0; i < m_typingRequestQueue.size(); ++i) {
+        if (m_typingRequestQueue[i].first == sendGuid) { m_typingRequestQueue.removeAt(i); break; }
+    }
+    m_typingRequestQueue.append(qMakePair(sendGuid, typing));
+    sendNextTypingRequest();
+}
+
+// Requests on a QNetworkAccessManager can run in parallel and finish in any order, so a stop
+// sent right after a start could reach the helper first and leave the bubble showing.
+// Waiting for each reply before sending the next keeps them in the order they were issued.
+void Backend::sendNextTypingRequest() {
+    while (!m_typingRequestInFlight && !m_typingRequestQueue.isEmpty()) {
+        const auto [sendGuid, typing] = m_typingRequestQueue.takeFirst();
+        const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(sendGuid));
+        QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/chat/%1/typing").arg(encoded));
+        if (req.url().isEmpty()) continue;
+        req.setTransferTimeout(5000);  // a stuck request shouldn't hold up the next state for long
+        QNetworkReply *reply = typing ? m_sendNam.post(req, QByteArray("{}")) : m_sendNam.deleteResource(req);
+        m_typingRequestInFlight = true;
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            reply->deleteLater();
+            m_typingRequestInFlight = false;
+            sendNextTypingRequest();
+        });
+    }
+}
+
+void Backend::notifyComposerTyping(const QString &chatGuid, bool hasText) {
+    if (!hasText || chatGuid.isEmpty()) {
+        stopComposerTyping();
+        return;
+    }
+    const QString canonical = resolveCanonicalChatGuid(chatGuid);
+    if (!m_outgoingTypingChatGuid.isEmpty() && m_outgoingTypingChatGuid != canonical) {
+        stopComposerTyping();
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // Re-announce at most every 10 s while typing continues; keystrokes only re-arm the idle timer
+    if (m_outgoingTypingChatGuid != canonical || now - m_outgoingTypingSentMs > 10000) {
+        m_outgoingTypingChatGuid = canonical;
+        m_outgoingTypingSentMs = now;
+        sendTypingState(canonical, true);
+    }
+    m_outgoingTypingIdleTimer.start();
+}
+
+void Backend::stopComposerTyping() {
+    m_outgoingTypingIdleTimer.stop();
+    if (m_outgoingTypingChatGuid.isEmpty()) return;
+    const QString guid = m_outgoingTypingChatGuid;
+    m_outgoingTypingChatGuid.clear();
+    m_outgoingTypingSentMs = 0;
+    sendTypingState(guid, false);
 }
 
 QString Backend::computeOutgoingReceiptText(
@@ -13035,6 +13214,9 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
         m_recentOutboundEffects.insert(trimmed, cleanEffectId);
     }
 
+    // Sending clears the typing bubble on its own; just drop our local state
+    m_outgoingTypingIdleTimer.stop();
+    m_outgoingTypingChatGuid.clear();
     const QString canonicalGuid = resolveCanonicalChatGuid(chatGuid);
     const QString sendChatGuid = resolveActiveSendChatGuid(canonicalGuid);
     const QString tempGuid = QStringLiteral("temp-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -13065,10 +13247,15 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
         optimistic.insert(QStringLiteral("expressiveEffect"), formatExpressiveEffectName(cleanEffectId));
         optimistic.insert(QStringLiteral("sendEffectLabel"), formatExpressiveEffectLabel(cleanEffectId));
     }
-    if (m_demoMode && m_demoChatMessages.contains(canonicalGuid)) {
+    const bool sendingToSelectedChat = canonicalGuid == m_selectedChatGuid || chatGuid == m_selectedChatGuid;
+    if (m_demoMode) {
+        // Demo history is the only copy, so keep the message even when another chat is open
+        // (a Send Later message can go out in the background)
+        if (!m_demoChatMessages.contains(canonicalGuid))
+            m_demoChatMessages.insert(canonicalGuid, sendingToSelectedChat ? m_messages : QVariantList());
         m_demoChatMessages[canonicalGuid].append(optimistic);
     }
-    if (canonicalGuid == m_selectedChatGuid || chatGuid == m_selectedChatGuid) {
+    if (sendingToSelectedChat) {
         m_messages.append(optimistic);
         enforceLatestOutgoingReceiptsInTimeline();
         emit messagesChanged();
@@ -14554,6 +14741,322 @@ bool Backend::copyImageToClipboard(const QString &localUrlOrPath, const QString 
 
     emit toastMessage(QStringLiteral("✓ Copied image to clipboard"));
     return true;
+}
+
+namespace {
+// Qt's own file dialog (not the desktop's) so it picks up the app theme set in main.cpp. It's
+// made a child of the BluePill window so tiling compositors (Hyprland, Sway) float it over the
+// app instead of tiling it beside it, and it opens centered on that window.
+QStringList runThemedFileDialog(QFileDialog &d) {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    // Explorer / Finder pickers keep iCloud Drive, Quick Look, favorites and thumbnails
+    if (d.exec() != QDialog::Accepted) return {};
+    return d.selectedFiles();
+#else
+    d.setOption(QFileDialog::DontUseNativeDialog);
+    d.setWindowModality(Qt::ApplicationModal);
+    QWindow *owner = QGuiApplication::focusWindow();
+    if (!owner) {
+        for (QWindow *w : QGuiApplication::topLevelWindows()) {
+            if (w->isVisible() && w->type() != Qt::Dialog) { owner = w; break; }
+        }
+    }
+    if (owner) {
+        while (owner->transientParent()) owner = owner->transientParent();
+        d.resize(qBound(560, owner->width() * 3 / 4, 960), qBound(380, owner->height() * 2 / 3, 640));
+        d.winId();  // create the native window so it can take a parent
+        if (QWindow *h = d.windowHandle()) h->setTransientParent(owner);
+        const QRect g = owner->geometry();
+        d.move(g.center() - QPoint(d.width() / 2, d.height() / 2));
+    }
+    if (d.exec() != QDialog::Accepted) return {};
+    return d.selectedFiles();
+#endif
+}
+} // namespace
+
+QStringList Backend::pickAttachmentFiles() {
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) return {};
+    QString startDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (startDir.isEmpty() || !QDir(startDir).exists()) startDir = QDir::homePath();
+    QFileDialog d(nullptr, tr("Choose Files"), startDir,
+                  tr("All Files (*);;"
+                     "Photos & Videos (*.jpg *.jpeg *.png *.gif *.heic *.heif *.webp *.bmp *.tiff *.mov *.mp4 *.m4v *.webm)"));
+    d.setFileMode(QFileDialog::ExistingFiles);
+    d.setAcceptMode(QFileDialog::AcceptOpen);
+    return runThemedFileDialog(d);
+}
+
+namespace {
+// Dropped web images/files are kept per user (never a shared /tmp folder) until they're sent;
+// folders older than a week are pruned the first time something is dropped.
+QString droppedFilesRoot() {
+    QString root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (root.isEmpty()) root = QDir::tempPath() + QStringLiteral("/bluepill-") + QDir::home().dirName();
+    return root + QStringLiteral("/drops");
+}
+
+void pruneOldDroppedFiles(const QString &root) {
+    const QDateTime cutoff = QDateTime::currentDateTime().addDays(-7);
+    const QFileInfoList dirs = QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo &fi : dirs) {
+        if (fi.lastModified() < cutoff) QDir(fi.absoluteFilePath()).removeRecursively();
+    }
+}
+
+struct DropDownload {
+    QString dir;
+    QString partPath;
+    QFile file;
+    qint64 written = 0;
+    QString failure;  // set when we abort on purpose
+};
+} // namespace
+
+void Backend::importDroppedUrls(const QStringList &urls, const QString &chatGuid) {
+    static constexpr qint64 kMaxDropBytes = 100LL * 1024 * 1024;  // iMessage's own attachment cap
+    static bool pruned = false;
+    const QString dropRoot = droppedFilesRoot();
+    if (!pruned) { pruned = true; pruneOldDroppedFiles(dropRoot); }
+    QSet<QString> seen;
+    for (const QString &raw : urls) {
+        const QString trimmed = raw.trimmed();
+        if (trimmed.isEmpty() || seen.contains(trimmed)) continue;
+        seen.insert(trimmed);
+        const QUrl url = trimmed.startsWith(QLatin1Char('/')) ? QUrl::fromLocalFile(trimmed) : QUrl(trimmed);
+        if (url.isLocalFile()) {
+            const QString path = url.toLocalFile();
+            if (QFileInfo(path).isFile()) emit droppedAttachmentReady(path, chatGuid);
+            continue;
+        }
+        const QString scheme = url.scheme().toLower();
+        if (scheme != QStringLiteral("http") && scheme != QStringLiteral("https")) continue;
+
+        auto dl = std::make_shared<DropDownload>();
+        dl->dir = dropRoot + QLatin1Char('/') + QUuid::createUuid().toString(QUuid::Id128).left(12);
+        if (!QDir().mkpath(dl->dir)) continue;
+#ifndef Q_OS_WIN
+        QFile::setPermissions(dropRoot, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        QFile::setPermissions(dl->dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+#endif
+        dl->partPath = dl->dir + QStringLiteral("/download.part");
+        dl->file.setFileName(dl->partPath);
+        if (!dl->file.open(QIODevice::WriteOnly)) { QDir(dl->dir).removeRecursively(); continue; }
+#ifndef Q_OS_WIN
+        dl->file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
+
+        // A plain request on the media manager: never the relay's makeRequest() (so the relay
+        // password can't reach a website), no cookies, and it can't hold up relay polling.
+        QNetworkRequest req(url);
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        req.setTransferTimeout(30000);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Mozilla/5.0 BluePill"));
+        QNetworkReply *reply = m_mediaNam.get(req);
+        connect(reply, &QNetworkReply::metaDataChanged, reply, [reply, dl]() {
+            const QString type = reply->header(QNetworkRequest::ContentTypeHeader).toString();
+            if (type.section(QLatin1Char(';'), 0, 0).trimmed().startsWith(QStringLiteral("text/html"), Qt::CaseInsensitive)) {
+                dl->failure = QStringLiteral("⚠ That link is a web page, not a photo or file");
+                reply->abort();
+            } else if (reply->header(QNetworkRequest::ContentLengthHeader).toLongLong() > kMaxDropBytes) {
+                dl->failure = QStringLiteral("⚠ That file is over 100 MB");
+                reply->abort();
+            }
+        });
+        connect(reply, &QNetworkReply::readyRead, reply, [reply, dl]() {
+            if (!dl->failure.isEmpty()) return;
+            const QByteArray chunk = reply->readAll();
+            dl->written += chunk.size();
+            if (dl->written > kMaxDropBytes) {
+                dl->failure = QStringLiteral("⚠ That file is over 100 MB");
+                reply->abort();
+                return;
+            }
+            if (dl->file.write(chunk) != chunk.size()) {
+                dl->failure = QStringLiteral("⚠ Couldn't save the dropped item");
+                reply->abort();
+            }
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, dl, chatGuid]() {
+            reply->deleteLater();
+            if (dl->failure.isEmpty() && reply->error() == QNetworkReply::NoError) {
+                const QByteArray rest = reply->readAll();
+                dl->written += rest.size();
+                if (dl->written > kMaxDropBytes) dl->failure = QStringLiteral("⚠ That file is over 100 MB");
+                else if (dl->file.write(rest) != rest.size()) dl->failure = QStringLiteral("⚠ Couldn't save the dropped item");
+            }
+            dl->file.close();
+            if (dl->failure.isEmpty() && reply->error() != QNetworkReply::NoError) {
+                dl->failure = QStringLiteral("⚠ Couldn't download the dropped item (%1)").arg(reply->errorString());
+            }
+            if (dl->failure.isEmpty() && dl->written == 0) dl->failure = QStringLiteral("⚠ The dropped link was empty");
+            if (!dl->failure.isEmpty()) {
+                QDir(dl->dir).removeRecursively();
+                emit toastMessage(dl->failure);
+                return;
+            }
+            const QString contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString().section(QLatin1Char(';'), 0, 0).trimmed();
+            QString name = QFileInfo(reply->url().path()).fileName();
+            name.replace(QRegularExpression(QStringLiteral(R"([^\w.\- ]+)")), QStringLiteral("_"));
+            while (name.startsWith(QLatin1Char('.'))) name.remove(0, 1);
+            if (name.isEmpty()) name = QStringLiteral("dropped");
+            QMimeDatabase mdb;
+            QMimeType mt = contentType.isEmpty() ? QMimeType() : mdb.mimeTypeForName(contentType.toLower());
+            if (!mt.isValid() || mt.isDefault()) mt = mdb.mimeTypeForFile(dl->partPath, QMimeDatabase::MatchContent);
+            if (QFileInfo(name).suffix().isEmpty() && !mt.preferredSuffix().isEmpty()) {
+                name += QLatin1Char('.') + mt.preferredSuffix();
+            }
+            const QString outPath = dl->dir + QLatin1Char('/') + name;
+            if (!QFile::rename(dl->partPath, outPath)) {
+                QDir(dl->dir).removeRecursively();
+                emit toastMessage(QStringLiteral("⚠ Couldn't save the dropped item"));
+                return;
+            }
+            emit droppedAttachmentReady(outPath, chatGuid);
+        });
+    }
+}
+
+static QString vcardEscape(QString v) {
+    v.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    v.replace(QLatin1Char(','), QStringLiteral("\\,"));
+    v.replace(QLatin1Char(';'), QStringLiteral("\\;"));
+    v.replace(QStringLiteral("\r\n"), QStringLiteral("\\n"));
+    v.replace(QLatin1Char('\n'), QStringLiteral("\\n"));
+    v.replace(QLatin1Char('\r'), QStringLiteral("\\n"));
+    return v;
+}
+
+QString Backend::contactVCard(const QString &address, const QString &displayName) const {
+    const QVariantMap rec = m_contactRecords.value(normalizeHandle(address));
+    auto str = [&rec](const char *key) { return rec.value(QString::fromLatin1(key)).toString().trimmed(); };
+    QString first = str("firstName"), last = str("lastName");
+    QString fn = (first + QLatin1Char(' ') + last).trimmed();
+    if (fn.isEmpty()) fn = str("organization");
+    if (fn.isEmpty()) fn = displayName.trimmed();
+    if (fn.isEmpty()) fn = address.trimmed();
+    if (rec.isEmpty() && !displayName.trimmed().isEmpty() && displayName.trimmed() != address.trimmed()) {
+        const QStringList parts = displayName.trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        first = parts.value(0);
+        last = parts.mid(1).join(QLatin1Char(' '));
+    }
+    QStringList lines{QStringLiteral("BEGIN:VCARD"), QStringLiteral("VERSION:3.0")};
+    lines << QStringLiteral("N:%1;%2;%3;;").arg(vcardEscape(last), vcardEscape(first), vcardEscape(str("middleName")));
+    lines << QStringLiteral("FN:%1").arg(vcardEscape(fn));
+    if (!str("nickname").isEmpty()) lines << QStringLiteral("NICKNAME:%1").arg(vcardEscape(str("nickname")));
+    if (!str("organization").isEmpty() || !str("department").isEmpty())
+        lines << QStringLiteral("ORG:%1;%2").arg(vcardEscape(str("organization")), vcardEscape(str("department")));
+    if (!str("jobTitle").isEmpty()) lines << QStringLiteral("TITLE:%1").arg(vcardEscape(str("jobTitle")));
+
+    auto typeParam = [](const QString &label) {
+        QString t = label.trimmed();
+        t.remove(QRegularExpression(QStringLiteral(R"([_$!<>]+)")));
+        t.replace(QRegularExpression(QStringLiteral(R"([^A-Za-z0-9-]+)")), QStringLiteral("-"));
+        return t.isEmpty() ? QString() : QStringLiteral(";TYPE=") + t.toUpper();
+    };
+    QSet<QString> haveAddr;
+    auto addList = [&](const char *key, const char *prop) {
+        for (const QVariant &v : rec.value(QString::fromLatin1(key)).toList()) {
+            const QVariantMap m = v.toMap();
+            const QString value = (v.typeId() == QMetaType::QString ? v.toString() : m.value(QStringLiteral("address")).toString()).trimmed();
+            if (value.isEmpty()) continue;
+            haveAddr.insert(normalizeHandle(value));
+            const QString p = QString::fromLatin1(prop);
+            if (p == QStringLiteral("ADR")) {
+                lines << QStringLiteral("ADR%1:;;%2;;;;").arg(typeParam(m.value(QStringLiteral("label")).toString()), vcardEscape(value));
+            } else {
+                lines << QStringLiteral("%1%2:%3").arg(p, typeParam(m.value(QStringLiteral("label")).toString()), vcardEscape(value));
+            }
+        }
+    };
+    addList("phoneNumbers", "TEL");
+    addList("emails", "EMAIL");
+    addList("addresses", "ADR");
+    addList("urls", "URL");
+    // Always include the address this chat uses
+    const QString a = address.trimmed();
+    if (!a.isEmpty() && !haveAddr.contains(normalizeHandle(a))) {
+        lines << (a.contains(QLatin1Char('@')) ? QStringLiteral("EMAIL:%1") : QStringLiteral("TEL:%1")).arg(vcardEscape(a));
+    }
+    const QString bday = str("birthday");
+    if (!bday.isEmpty()) lines << QStringLiteral("BDAY:%1").arg(vcardEscape(bday));
+    if (!str("note").isEmpty()) lines << QStringLiteral("NOTE:%1").arg(vcardEscape(str("note")));
+    lines << QStringLiteral("END:VCARD");
+    return lines.join(QStringLiteral("\r\n")) + QStringLiteral("\r\n");
+}
+
+// A file name for a contact card that's safe on every OS: no path separators, no characters
+// Windows rejects, and no leading dots (which would hide the file or mean "." / "..").
+static QString contactCardBaseName(const QString &address, const QString &displayName) {
+    QString base = displayName.trimmed().isEmpty() ? address.trimmed() : displayName.trimmed();
+    base.replace(QRegularExpression(QStringLiteral(R"([^\w.\- ]+)")), QStringLiteral("_"));
+    while (base.startsWith(QLatin1Char('.'))) base.remove(0, 1);
+    base = base.trimmed();
+    return base.isEmpty() ? QStringLiteral("Contact") : base;
+}
+
+QString Backend::writeContactVCardFile(const QString &address, const QString &displayName) const {
+    const QString card = contactVCard(address, displayName);
+    const QString base = contactCardBaseName(address, displayName);
+    // Per-user cache dir: a shared /tmp/bluepill-vcards made 0700 by one user blocks every other
+    QString cacheRoot = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cacheRoot.isEmpty()) cacheRoot = QDir::tempPath() + QStringLiteral("/bluepill-") + QDir::home().dirName();
+    const QString dir = cacheRoot + QStringLiteral("/vcards");
+    if (!QDir().mkpath(dir)) return QString();
+#ifndef Q_OS_WIN
+    QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+#endif
+    const QString path = dir + QLatin1Char('/') + base + QStringLiteral(".vcf");
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return QString();
+    f.write(card.toUtf8());
+    if (!f.commit()) return QString();
+#ifndef Q_OS_WIN
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
+    return path;
+}
+
+void Backend::copyContactVCard(const QString &address, const QString &displayName) {
+    QClipboard *cb = QGuiApplication::clipboard();
+    if (!cb) return;
+    const QString card = contactVCard(address, displayName);
+    auto *mime = new QMimeData;
+    mime->setData(QStringLiteral("text/vcard"), card.toUtf8());
+    mime->setData(QStringLiteral("text/x-vcard"), card.toUtf8());
+    mime->setText(card);
+    cb->setMimeData(mime);
+    emit toastMessage(QStringLiteral("✓ Contact copied"));
+}
+
+bool Backend::saveContactVCardAs(const QString &address, const QString &displayName) {
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) return false;
+    const QString base = contactCardBaseName(address, displayName);
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    if (dir.isEmpty()) dir = QDir::homePath();
+    QFileDialog d(nullptr, tr("Save Contact"), dir + QLatin1Char('/') + base + QStringLiteral(".vcf"), tr("vCard (*.vcf)"));
+    d.setAcceptMode(QFileDialog::AcceptSave);
+    d.setFileMode(QFileDialog::AnyFile);
+    d.setDefaultSuffix(QStringLiteral("vcf"));
+    const QStringList chosen = runThemedFileDialog(d);
+    const QString out = chosen.isEmpty() ? QString() : chosen.first();
+    if (out.isEmpty()) return false;
+    QSaveFile f(out);
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    f.write(contactVCard(address, displayName).toUtf8());
+    const bool ok = f.commit();
+    emit toastMessage(ok ? QStringLiteral("✓ Saved %1").arg(QFileInfo(out).fileName())
+                         : QStringLiteral("⚠ Couldn't save the contact"));
+    return ok;
+}
+
+void Backend::openContactVCard(const QString &address, const QString &displayName) {
+    const QString path = writeContactVCardFile(address, displayName);
+    if (path.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        emit toastMessage(QStringLiteral("⚠ No app is set up to open contacts (.vcf)"));
+    }
 }
 
 QString Backend::pasteClipboardImageToTempFile() {
@@ -16687,6 +17190,7 @@ QString Backend::ensureNotificationSoundFile(const QString &preset) {
     int durationMs = 420;
     if (norm == QStringLiteral("marimba")) durationMs = 460;
     else if (norm == QStringLiteral("pop")) durationMs = 180;
+    else if (norm == QStringLiteral("bubblepop")) durationMs = 120;
     else if (norm == QStringLiteral("glass")) durationMs = 340;
 
     const int numSamples = (sampleRate * durationMs) / 1000;
@@ -16723,6 +17227,12 @@ QString Backend::ensureNotificationSoundFile(const QString &preset) {
                 env = std::sin((t / 0.095) * 3.14159265358979323846);
                 sig = 0.85 * std::sin(sweepPhase);
             }
+        } else if (norm == QStringLiteral("bubblepop")) {
+            // A bubble bursting: a tiny click, then a resonance whose pitch shoots up as it collapses
+            const double phase = twoPi * (520.0 * t + 0.5 * 52000.0 * t * t);
+            env = std::min(1.0, t / 0.0015) * std::exp(-t * 48.0);
+            sig = 0.9 * std::sin(phase) + 0.25 * std::sin(2.0 * phase) * std::exp(-t * 90.0);
+            if (t < 0.0025) sig += 0.6 * std::sin(twoPi * 4200.0 * t) * (1.0 - t / 0.0025);
         } else if (norm == QStringLiteral("glass")) {
             env = std::min(1.0, t / 0.002) * std::exp(-t * 10.5);
             sig = 0.72 * std::sin(twoPi * 1760.0 * t)
@@ -19378,51 +19888,221 @@ void Backend::sendMessageWithEffect(const QString &text, const QString &effectId
     sendMessage(m_selectedChatGuid, text, replyToGuid, effectId);
 }
 
-void Backend::scheduleMessage(const QString &text, qint64 sendAtMs) {
-    if (text.trimmed().isEmpty() || m_selectedChatGuid.isEmpty()) return;
-    const QString scheduleId = QStringLiteral("sched-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+namespace {
+// Server items use message/sendAt; keep the client's text/sendAtMs/scheduleId shape everywhere.
+QVariantMap normalizeScheduledItem(const QVariantMap &raw) {
     QVariantMap item;
-    item.insert(QStringLiteral("id"), scheduleId);
-    item.insert(QStringLiteral("scheduleId"), scheduleId);
-    item.insert(QStringLiteral("chatGuid"), m_selectedChatGuid);
-    item.insert(QStringLiteral("text"), text.trimmed());
-    item.insert(QStringLiteral("sendAtMs"), sendAtMs);
-    item.insert(QStringLiteral("sendAtDateText"), QDateTime::fromMSecsSinceEpoch(sendAtMs).toString(QStringLiteral("M/d h:mm AP")));
-    m_scheduledMessages.append(item);
-    emit scheduledMessagesChanged();
+    const QString id = raw.value(QStringLiteral("scheduleId"), raw.value(QStringLiteral("id"))).toString().trimmed();
+    const QString text = raw.value(QStringLiteral("text"), raw.value(QStringLiteral("message"))).toString();
+    const qint64 sendAt = raw.value(QStringLiteral("sendAtMs"), raw.value(QStringLiteral("sendAt"))).toLongLong();
+    item.insert(QStringLiteral("id"), id);
+    item.insert(QStringLiteral("scheduleId"), id);
+    item.insert(QStringLiteral("chatGuid"), raw.value(QStringLiteral("chatGuid")).toString());
+    item.insert(QStringLiteral("text"), text);
+    item.insert(QStringLiteral("sendAtMs"), sendAt);
+    item.insert(QStringLiteral("sendAtDateText"), QDateTime::fromMSecsSinceEpoch(sendAt).toString(QStringLiteral("M/d h:mm AP")));
+    const QString effect = raw.value(QStringLiteral("effectId")).toString().trimmed();
+    const QString reply = raw.value(QStringLiteral("replyToGuid"), raw.value(QStringLiteral("selectedMessageGuid"))).toString().trimmed();
+    if (!effect.isEmpty()) item.insert(QStringLiteral("effectId"), effect);
+    if (!reply.isEmpty()) item.insert(QStringLiteral("replyToGuid"), reply);
+    return item;
+}
+} // namespace
 
-    if (!m_demoMode && !m_serverUrl.isEmpty()) {
-        QJsonObject payload;
-        payload.insert(QStringLiteral("chatGuid"), m_selectedChatGuid);
-        payload.insert(QStringLiteral("message"), text.trimmed());
-        payload.insert(QStringLiteral("sendAt"), sendAtMs);
-        payload.insert(QStringLiteral("scheduleId"), scheduleId);
-        QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/message/schedule"));
-        if (!req.url().isEmpty()) {
-            QNetworkReply *reply = m_sendNam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-            connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+void Backend::scheduleMessage(const QString &text, qint64 sendAtMs, const QString &scheduleId,
+                              const QString &effectId, const QString &replyToGuid) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return;
+    QString chatGuid = m_selectedChatGuid;
+    QString id = scheduleId.trimmed();
+    QVariantMap previous;  // the edited schedule as it was, to roll back to
+    if (!id.isEmpty()) {
+        // Editing: keep the conversation it was scheduled in
+        for (const QVariant &v : std::as_const(m_scheduledMessages)) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("id")).toString() == id) { previous = m; chatGuid = m.value(QStringLiteral("chatGuid")).toString(); break; }
+        }
+        if (previous.isEmpty()) id.clear();
+    }
+    if (chatGuid.isEmpty()) return;
+    if (id.isEmpty()) id = QStringLiteral("sched-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QVariantMap raw;
+    raw.insert(QStringLiteral("id"), id);
+    raw.insert(QStringLiteral("chatGuid"), chatGuid);
+    raw.insert(QStringLiteral("text"), trimmed);
+    raw.insert(QStringLiteral("sendAtMs"), sendAtMs);
+    raw.insert(QStringLiteral("effectId"), effectId.trimmed());
+    raw.insert(QStringLiteral("replyToGuid"), replyToGuid.trimmed());
+    upsertScheduledMessage(raw);
+
+    if (m_demoMode || m_serverUrl.isEmpty()) return;
+    // The relay upserts by scheduleId, so an edit is the same call with the same id
+    QJsonObject payload;
+    payload.insert(QStringLiteral("id"), id);
+    payload.insert(QStringLiteral("chatGuid"), resolveActiveSendChatGuid(chatGuid));
+    payload.insert(QStringLiteral("message"), trimmed);
+    payload.insert(QStringLiteral("sendAt"), sendAtMs);
+    payload.insert(QStringLiteral("scheduleId"), id);
+    if (!effectId.trimmed().isEmpty()) payload.insert(QStringLiteral("effectId"), effectId.trimmed());
+    if (!replyToGuid.trimmed().isEmpty()) payload.insert(QStringLiteral("selectedMessageGuid"), replyToGuid.trimmed());
+    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/message/schedule"));
+    if (req.url().isEmpty()) return;
+    m_pendingScheduleIds.insert(id);
+    QNetworkReply *reply = m_sendNam.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id, chatGuid, trimmed, previous]() {
+        reply->deleteLater();
+        m_pendingScheduleIds.remove(id);
+        if (reply->error() == QNetworkReply::NoError) return;
+        // Roll back: an edit returns to what the relay still has, a new one disappears
+        if (previous.isEmpty()) removeScheduledMessage(id);
+        else upsertScheduledMessage(previous);
+        emit toastMessage(QStringLiteral("⚠ Couldn't schedule the message (%1)").arg(reply->errorString()));
+        emit scheduledMessageFailed(chatGuid, trimmed);
+    });
+}
+
+void Backend::upsertScheduledMessage(const QVariantMap &raw) {
+    const QVariantMap item = normalizeScheduledItem(raw);
+    const QString id = item.value(QStringLiteral("id")).toString();
+    if (id.isEmpty() || item.value(QStringLiteral("chatGuid")).toString().isEmpty()) return;
+    for (int i = 0; i < m_scheduledMessages.size(); ++i) {
+        if (m_scheduledMessages[i].toMap().value(QStringLiteral("id")).toString() == id) {
+            if (m_scheduledMessages[i].toMap() == item) return;
+            m_scheduledMessages[i] = item;
+            emit scheduledMessagesChanged();
+            return;
         }
     }
+    m_scheduledMessages.append(item);
+    if (m_demoMode || m_serverUrl.isEmpty()) m_scheduleDispatchTimer.start();
+    emit scheduledMessagesChanged();
+}
+
+bool Backend::removeScheduledMessage(const QString &scheduleId) {
+    if (scheduleId.isEmpty()) return false;
+    for (int i = 0; i < m_scheduledMessages.size(); ++i) {
+        const QVariantMap m = m_scheduledMessages[i].toMap();
+        if (m.value(QStringLiteral("scheduleId")).toString() == scheduleId || m.value(QStringLiteral("id")).toString() == scheduleId) {
+            m_scheduledMessages.removeAt(i);
+            emit scheduledMessagesChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+QVariantList Backend::scheduledMessagesForChat(const QString &chatGuid) const {
+    QVariantList out;
+    if (chatGuid.isEmpty()) return out;
+    for (const QVariant &v : m_scheduledMessages) {
+        const QString cg = v.toMap().value(QStringLiteral("chatGuid")).toString();
+        if (cg == chatGuid || isSameConversation(cg, chatGuid)) out.append(v);
+    }
+    std::sort(out.begin(), out.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value(QStringLiteral("sendAtMs")).toLongLong() < b.toMap().value(QStringLiteral("sendAtMs")).toLongLong();
+    });
+    return out;
+}
+
+void Backend::fetchScheduledMessages() {
+    if (m_demoMode || m_serverUrl.isEmpty() || m_password.isEmpty()) return;
+    const QString relay = m_serverUrl;
+    QNetworkReply *reply = m_nam.get(makeRequest(QStringLiteral("/api/v1/message/schedule")));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, relay]() {
+        reply->deleteLater();
+        if (relay != m_serverUrl || reply->error() != QNetworkReply::NoError) return;
+        applyScheduledMessagesResponse(reply->readAll());
+    });
+}
+
+void Backend::applyScheduledMessagesResponse(const QByteArray &body) {
+    const QJsonValue data = QJsonDocument::fromJson(body).object().value(QStringLiteral("data"));
+    if (!data.isArray()) return;  // older relays: keep what we have
+    QVariantList next;
+    for (const QJsonValue &v : data.toArray()) {
+        const QVariantMap raw = v.toObject().toVariantMap();
+        if (raw.value(QStringLiteral("status"), QStringLiteral("scheduled")).toString() != QStringLiteral("scheduled")) continue;
+        const QVariantMap item = normalizeScheduledItem(raw);
+        if (!item.value(QStringLiteral("id")).toString().isEmpty()) next.append(item);
+    }
+    // Requests still in flight win over this snapshot: keep new/edited schedules we just sent,
+    // and leave out ones we're cancelling, so the list doesn't flicker back and forth
+    for (int i = next.size() - 1; i >= 0; --i) {
+        if (m_pendingCancelScheduleIds.contains(next[i].toMap().value(QStringLiteral("id")).toString())) next.removeAt(i);
+    }
+    for (const QVariant &v : std::as_const(m_scheduledMessages)) {
+        const QString id = v.toMap().value(QStringLiteral("id")).toString();
+        if (!m_pendingScheduleIds.contains(id)) continue;
+        bool replaced = false;
+        for (QVariant &n : next) {
+            if (n.toMap().value(QStringLiteral("id")).toString() == id) { n = v; replaced = true; break; }
+        }
+        if (!replaced) next.append(v);
+    }
+    if (next == m_scheduledMessages) return;
+    m_scheduledMessages = next;
+    emit scheduledMessagesChanged();
+}
+
+void Backend::dispatchDueLocalScheduledMessages() {
+    // Only without a relay (demo / offline setup); a relay sends them itself and tells us.
+    if (!(m_demoMode || m_serverUrl.isEmpty())) { m_scheduleDispatchTimer.stop(); return; }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QVariantList due;
+    for (const QVariant &v : std::as_const(m_scheduledMessages))
+        if (v.toMap().value(QStringLiteral("sendAtMs")).toLongLong() <= now) due.append(v);
+    for (const QVariant &v : due) {
+        const QVariantMap m = v.toMap();
+        removeScheduledMessage(m.value(QStringLiteral("id")).toString());
+        sendMessage(m.value(QStringLiteral("chatGuid")).toString(), m.value(QStringLiteral("text")).toString(),
+                    m.value(QStringLiteral("replyToGuid")).toString(), m.value(QStringLiteral("effectId")).toString());
+    }
+    if (m_scheduledMessages.isEmpty()) m_scheduleDispatchTimer.stop();
 }
 
 void Backend::cancelScheduledMessage(const QString &scheduleId) {
-    for (int i = 0; i < m_scheduledMessages.size(); ++i) {
-        if (m_scheduledMessages[i].toMap().value(QStringLiteral("scheduleId")).toString() == scheduleId ||
-            m_scheduledMessages[i].toMap().value(QStringLiteral("id")).toString() == scheduleId) {
-            m_scheduledMessages.removeAt(i);
-            emit scheduledMessagesChanged();
-            break;
-        }
+    QVariantMap previous;
+    for (const QVariant &v : std::as_const(m_scheduledMessages)) {
+        if (v.toMap().value(QStringLiteral("id")).toString() == scheduleId) { previous = v.toMap(); break; }
     }
+    removeScheduledMessage(scheduleId);
+    if (m_demoMode || m_serverUrl.isEmpty()) return;
+    const QString encodedScheduleId = QString::fromUtf8(QUrl::toPercentEncoding(scheduleId));
+    QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/message/schedule/") + encodedScheduleId);
+    if (req.url().isEmpty()) return;
+    m_pendingCancelScheduleIds.insert(scheduleId);
+    QNetworkReply *reply = m_sendNam.deleteResource(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, scheduleId, previous]() {
+        reply->deleteLater();
+        m_pendingCancelScheduleIds.remove(scheduleId);
+        // 404: the relay no longer has it (already sent or cancelled elsewhere), so it's gone either way
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() == QNetworkReply::NoError || status == 404) return;
+        if (!previous.isEmpty()) upsertScheduledMessage(previous);
+        emit toastMessage(QStringLiteral("⚠ Couldn't cancel the scheduled message (%1)").arg(reply->errorString()));
+    });
+}
 
-    if (!m_demoMode && !m_serverUrl.isEmpty()) {
-        const QString encodedScheduleId = QString::fromUtf8(QUrl::toPercentEncoding(scheduleId));
-        QNetworkRequest req = makeRequest(QStringLiteral("/api/v1/message/schedule/") + encodedScheduleId);
-        if (!req.url().isEmpty()) {
-            QNetworkReply *reply = m_sendNam.deleteResource(req);
-            connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
-        }
+void Backend::playPopSound() {
+    if (!m_notificationSoundEnabled) return;
+    m_popSoundPlayCountForTest++;
+    const QString soundPath = ensureNotificationSoundFile(QStringLiteral("bubblepop"));
+    if (soundPath.isEmpty() || m_demoMode || QGuiApplication::platformName() == QStringLiteral("offscreen")) return;
+#ifdef Q_OS_WIN
+    const QString winPath = QDir::toNativeSeparators(soundPath);
+    PlaySoundW(reinterpret_cast<LPCWSTR>(winPath.utf16()), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+#else
+    const QString out = effectiveAudioOutputDevice();
+    QStringList pwArgs;
+    if (!out.isEmpty()) pwArgs << QStringLiteral("--target") << out;
+    pwArgs << soundPath;
+    if (!QProcess::startDetached(QStringLiteral("pw-play"), pwArgs)) {
+        QStringList paArgs;
+        if (!out.isEmpty()) paArgs << (QStringLiteral("--device=") + out);
+        paArgs << soundPath;
+        QProcess::startDetached(QStringLiteral("paplay"), paArgs);
     }
+#endif
 }
 
 void Backend::addParticipantToActiveChat(const QString &address) {
