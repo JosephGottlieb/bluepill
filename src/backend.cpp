@@ -1161,6 +1161,7 @@ void Backend::setStateFilePath(const QString &path) {
     m_localReadMutationTimeMs.clear();
     m_chats.clear();
     m_chatMessagesCache.clear();
+    m_failedOptimisticMessages.clear();
     m_seenMessageGuids.clear();
     m_notifiedMessageGuids.clear();
     m_pendingDeliveryMessages.clear();
@@ -10289,6 +10290,15 @@ void Backend::stopComposerTyping() {
     sendTypingState(guid, false);
 }
 
+static QString computeMetaBadgeText(const QString &baseTimeText, bool isEdited, const QString &sendEffectLabel, bool isFailed) {
+    QStringList metaParts;
+    if (!baseTimeText.isEmpty()) metaParts.append(baseTimeText);
+    if (isEdited) metaParts.append(QStringLiteral("Edited"));
+    if (!sendEffectLabel.isEmpty()) metaParts.append(sendEffectLabel);
+    if (isFailed) metaParts.append(QStringLiteral("⚠ Not Delivered"));
+    return metaParts.join(QStringLiteral(" · "));
+}
+
 QString Backend::computeOutgoingReceiptText(
     const QJsonObject &msgObj,
     bool hasLaterIncomingReply,
@@ -10795,12 +10805,7 @@ QVariantList Backend::buildMessageListFromApi(
             receiptText = QStringLiteral("⚠ Not Delivered");
         }
         const QString baseTimeText = dateCreated > 0 ? QDateTime::fromMSecsSinceEpoch(dateCreated).toString(QStringLiteral("h:mm AP")) : QString();
-        QStringList metaParts;
-        if (!baseTimeText.isEmpty()) metaParts.append(baseTimeText);
-        if (isEdited) metaParts.append(QStringLiteral("Edited"));
-        if (!sendEffectLabel.isEmpty()) metaParts.append(sendEffectLabel);
-        if (isFailed) metaParts.append(QStringLiteral("⚠ Not Delivered"));
-        const QString metaBadgeText = metaParts.join(QStringLiteral(" · "));
+        const QString metaBadgeText = computeMetaBadgeText(baseTimeText, isEdited, sendEffectLabel, isFailed);
         const QString otpCode = extractVerificationCode(text);
 
         QString itemChatGuid = m.value(QStringLiteral("chatGuid")).toString().trimmed();
@@ -11258,6 +11263,11 @@ void Backend::cacheMessageForChat(const QString &chatGuid, const QJsonObject &ra
                     }
                     vm.insert(QStringLiteral("isFailed"), msgErr != 0);
                     vm.insert(QStringLiteral("errorCode"), msgErr);
+                    vm.insert(QStringLiteral("metaBadgeText"),
+                              computeMetaBadgeText(vm.value(QStringLiteral("timeText")).toString(),
+                                                   vm.value(QStringLiteral("isEdited")).toBool(),
+                                                   vm.value(QStringLiteral("sendEffectLabel")).toString(),
+                                                   msgErr != 0));
                     if (vm.value(QStringLiteral("expressiveSendStyleId")).toString().isEmpty() && m_recentOutboundEffects.contains(incomingText)) {
                         const QString effId = m_recentOutboundEffects.value(incomingText);
                         vm.insert(QStringLiteral("expressiveSendStyleId"), effId);
@@ -11445,21 +11455,23 @@ void Backend::rebuildSelectedChatMessages() {
         }
     }
     QVariantList retainedOptimistic;
+    QSet<QString> retainedOptimisticGuids;
     QSet<QString> consumedNextGuids;
-    for (const QVariant &curr : m_messages) {
-        const QVariantMap cm = curr.toMap();
+    auto maybeRetainOptimistic = [&](const QVariantMap &cm) {
         const QString g = cm.value(QStringLiteral("guid")).toString();
-        if (m_deletedMessageGuids.contains(g)) {
-            continue;
+        if (g.isEmpty() || m_deletedMessageGuids.contains(g) || retainedOptimisticGuids.contains(g)) {
+            return;
         }
         if (g.startsWith(QStringLiteral("temp-")) || g.startsWith(QStringLiteral("bp-"))) {
             const QString optChatGuid = cm.value(QStringLiteral("chatGuid")).toString();
             if (optChatGuid.isEmpty() || optChatGuid != m_selectedChatGuid) {
-                continue;
+                return;
             }
+            const bool isFailedOpt = cm.value(QStringLiteral("isFailed")).toBool() ||
+                                     (cm.value(QStringLiteral("errorCode")).toInt(0) != 0);
             const qint64 optTs = cm.value(QStringLiteral("optimisticCreatedAtMs")).toLongLong();
-            if (optTs <= 0 || (nowRebuildMs - optTs) > 45000LL) {
-                continue;
+            if (!isFailedOpt && (optTs <= 0 || (nowRebuildMs - optTs) > 45000LL)) {
+                return;
             }
             const QString txt = cm.value(QStringLiteral("text")).toString().trimmed();
             const bool cmHasAtt = cm.value(QStringLiteral("hasImageAttachment")).toBool() ||
@@ -11491,7 +11503,7 @@ void Backend::rebuildSelectedChatMessages() {
                 if (alreadyPresentRealGuids.contains(nGuid)) {
                     continue;
                 }
-                if (nm.value(QStringLiteral("isFromMe")).toBool()) {
+                if (!isFailedOpt && nm.value(QStringLiteral("isFromMe")).toBool()) {
                     const QString nTxt = nm.value(QStringLiteral("text")).toString().trimmed();
                     const bool nHasAtt = nm.value(QStringLiteral("hasImageAttachment")).toBool() ||
                                          nm.value(QStringLiteral("hasFileAttachment")).toBool();
@@ -11503,9 +11515,17 @@ void Backend::rebuildSelectedChatMessages() {
                 }
             }
             if (!echoed) {
-                retainedOptimistic.append(curr);
+                retainedOptimisticGuids.insert(g);
+                retainedOptimistic.append(cm);
             }
         }
+    };
+    for (const QVariant &curr : m_messages) {
+        maybeRetainOptimistic(curr.toMap());
+    }
+    const QVariantList failedList = m_failedOptimisticMessages.value(m_selectedChatGuid);
+    for (const QVariant &fItem : failedList) {
+        maybeRetainOptimistic(fItem.toMap());
     }
     auto effectiveMsgTs = [](const QVariantMap &vm) -> qint64 {
         const qint64 dc = vm.value(QStringLiteral("dateCreated")).toLongLong();
@@ -13311,7 +13331,57 @@ QString Backend::resolveMergedOutgoingReceiptAndPending(
     return finalReceipt;
 }
 
+void Backend::recordFailedOptimisticMessage(const QString &canonicalGuid, const QVariantMap &failedMsg) {
+    const QString guid = failedMsg.value(QStringLiteral("guid")).toString().trimmed();
+    if (canonicalGuid.isEmpty() || guid.isEmpty()) return;
+    QVariantList &list = m_failedOptimisticMessages[canonicalGuid];
+    for (int i = 0; i < list.size(); ++i) {
+        if (list[i].toMap().value(QStringLiteral("guid")).toString() == guid) {
+            list[i] = failedMsg;
+            return;
+        }
+    }
+    list.append(failedMsg);
+    while (list.size() > 50) {
+        list.removeFirst();
+    }
+}
+
+void Backend::removeFailedOptimisticMessage(const QString &canonicalGuid, const QString &failedGuid) {
+    const QString g = failedGuid.trimmed();
+    if (g.isEmpty()) return;
+    if (!canonicalGuid.isEmpty() && m_failedOptimisticMessages.contains(canonicalGuid)) {
+        QVariantList &list = m_failedOptimisticMessages[canonicalGuid];
+        for (int i = list.size() - 1; i >= 0; --i) {
+            if (list[i].toMap().value(QStringLiteral("guid")).toString() == g) {
+                list.removeAt(i);
+            }
+        }
+        if (list.isEmpty()) {
+            m_failedOptimisticMessages.remove(canonicalGuid);
+        }
+        return;
+    }
+    for (auto it = m_failedOptimisticMessages.begin(); it != m_failedOptimisticMessages.end();) {
+        QVariantList &list = it.value();
+        for (int i = list.size() - 1; i >= 0; --i) {
+            if (list[i].toMap().value(QStringLiteral("guid")).toString() == g) {
+                list.removeAt(i);
+            }
+        }
+        if (list.isEmpty()) {
+            it = m_failedOptimisticMessages.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void Backend::sendMessage(const QString &chatGuid, const QString &text, const QString &replyToGuid, const QString &effectId) {
+    sendMessageInternal(chatGuid, text, replyToGuid, effectId, QString());
+}
+
+void Backend::sendMessageInternal(const QString &chatGuid, const QString &text, const QString &replyToGuid, const QString &effectId, const QString &sendChatGuidOverride) {
     const QString trimmed = replaceEmojiShortcodes(text.trimmed());
     if (chatGuid.isEmpty() || trimmed.isEmpty()) return;
 
@@ -13324,7 +13394,9 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
     m_outgoingTypingIdleTimer.stop();
     m_outgoingTypingChatGuid.clear();
     const QString canonicalGuid = resolveCanonicalChatGuid(chatGuid);
-    const QString sendChatGuid = resolveActiveSendChatGuid(canonicalGuid);
+    const QString sendChatGuid = sendChatGuidOverride.trimmed().isEmpty()
+                                     ? resolveActiveSendChatGuid(canonicalGuid)
+                                     : sendChatGuidOverride.trimmed();
     const QString tempGuid = QStringLiteral("temp-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
 
     // Optimistic UI append (scoped to canonicalGuid so background sends never bleed into another selected chat's timeline)
@@ -13444,12 +13516,31 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
 
         if (sendErrCode != 0) {
             if (!realGuid.isEmpty() && !looksLikeSyntheticChatGuid) {
+                QJsonObject errObj = dataObj;
+                if (errObj.value(QStringLiteral("tempGuid")).toString().trimmed().isEmpty() && !tempGuid.isEmpty()) {
+                    errObj.insert(QStringLiteral("tempGuid"), tempGuid);
+                }
+                if (!errObj.contains(QStringLiteral("isFromMe"))) {
+                    errObj.insert(QStringLiteral("isFromMe"), true);
+                }
+                if (extractMessageText(errObj).trimmed().isEmpty() && !trimmed.isEmpty()) {
+                    errObj.insert(QStringLiteral("text"), trimmed);
+                }
+                if (errObj.value(QStringLiteral("dateCreated")).toVariant().toLongLong() <= 0) {
+                    errObj.insert(QStringLiteral("dateCreated"), optNowMs);
+                }
                 m_seenMessageGuids.insert(realGuid);
-                cacheMessageForChat(canonicalGuid, dataObj);
+                removeFailedOptimisticMessage(canonicalGuid, tempGuid);
+                if (m_chatMessagesCache.contains(canonicalGuid)) {
+                    m_chatMessagesCache[canonicalGuid].remove(tempGuid);
+                }
+                cacheMessageForChat(canonicalGuid, errObj);
                 saveMessagesCache();
                 if (canonicalGuid == m_selectedChatGuid) {
                     rebuildSelectedChatMessages();
                 }
+                emit toastMessage(QStringLiteral("⚠ Message failed to send"));
+                return true;
             }
             return false;
         }
@@ -13549,6 +13640,11 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
                     m.insert(QStringLiteral("receiptText"), finalReceipt);
                     m.insert(QStringLiteral("isFailed"), mergedErrCode != 0);
                     m.insert(QStringLiteral("errorCode"), mergedErrCode);
+                    m.insert(QStringLiteral("metaBadgeText"),
+                             computeMetaBadgeText(m.value(QStringLiteral("timeText")).toString(),
+                                                  m.value(QStringLiteral("isEdited")).toBool(),
+                                                  m.value(QStringLiteral("sendEffectLabel")).toString(),
+                                                  mergedErrCode != 0));
                     m_messages[realIdx] = m;
                     for (int k = dupOrTempIndices.size() - 1; k >= 0; --k) {
                         m_messages.removeAt(dupOrTempIndices[k]);
@@ -13562,6 +13658,11 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
                     m.insert(QStringLiteral("receiptText"), finalReceipt);
                     m.insert(QStringLiteral("isFailed"), mergedErrCode != 0);
                     m.insert(QStringLiteral("errorCode"), mergedErrCode);
+                    m.insert(QStringLiteral("metaBadgeText"),
+                             computeMetaBadgeText(m.value(QStringLiteral("timeText")).toString(),
+                                                  m.value(QStringLiteral("isEdited")).toBool(),
+                                                  m.value(QStringLiteral("sendEffectLabel")).toString(),
+                                                  mergedErrCode != 0));
                     m_messages[keepIdx] = m;
                     for (int k = dupOrTempIndices.size() - 1; k >= 1; --k) {
                         m_messages.removeAt(dupOrTempIndices[k]);
@@ -13588,10 +13689,19 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
         }
     };
 
-    auto markOptimisticFailed = [this, canonicalGuid, tempGuid]() {
+    auto markOptimisticFailed = [this, canonicalGuid, tempGuid, optimistic]() {
         if (m_chatMessagesCache.contains(canonicalGuid)) {
             m_chatMessagesCache[canonicalGuid].remove(tempGuid);
         }
+        QVariantMap failedCopy = optimistic;
+        failedCopy.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
+        failedCopy.insert(QStringLiteral("isFailed"), true);
+        failedCopy.insert(QStringLiteral("errorCode"), 4);
+        failedCopy.insert(QStringLiteral("metaBadgeText"),
+                          computeMetaBadgeText(failedCopy.value(QStringLiteral("timeText")).toString(),
+                                               failedCopy.value(QStringLiteral("isEdited")).toBool(),
+                                               failedCopy.value(QStringLiteral("sendEffectLabel")).toString(),
+                                               true));
         if (canonicalGuid == m_selectedChatGuid) {
             bool updated = false;
             for (int i = 0; i < m_messages.size(); ++i) {
@@ -13600,14 +13710,23 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
                     m.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
                     m.insert(QStringLiteral("isFailed"), true);
                     m.insert(QStringLiteral("errorCode"), 4);
+                    m.insert(QStringLiteral("metaBadgeText"),
+                             computeMetaBadgeText(m.value(QStringLiteral("timeText")).toString(),
+                                                  m.value(QStringLiteral("isEdited")).toBool(),
+                                                  m.value(QStringLiteral("sendEffectLabel")).toString(),
+                                                  true));
                     m_messages[i] = m;
+                    failedCopy = m;
                     updated = true;
                     break;
                 }
             }
+            recordFailedOptimisticMessage(canonicalGuid, failedCopy);
             if (updated) {
                 emit messagesChanged();
             }
+        } else {
+            recordFailedOptimisticMessage(canonicalGuid, failedCopy);
         }
         emit toastMessage(QStringLiteral("⚠ Message failed to send"));
     };
@@ -13786,18 +13905,166 @@ void Backend::sendMessage(const QString &chatGuid, const QString &text, const QS
 }
 
 void Backend::resendMessage(const QString &chatGuid, const QString &failedGuid, const QString &text) {
-    const QString trimmed = text.trimmed();
     const QString canonicalGuid = resolveCanonicalChatGuid(chatGuid.isEmpty() ? m_selectedChatGuid : chatGuid);
-    if (canonicalGuid.isEmpty() || trimmed.isEmpty()) return;
+    if (canonicalGuid.isEmpty()) return;
 
-    // Remove the failed optimistic row before re-sending so we don't leave a duplicate bubble
-    if (!failedGuid.isEmpty()) {
+    // Resolve active send chat BEFORE removing the failed message from cache so
+    // merged iMessage/SMS error-routing still sees that a sibling service failed.
+    const QString sendChatGuid = resolveActiveSendChatGuid(canonicalGuid);
+
+    const QString cleanFailedGuid = failedGuid.trimmed();
+    QVariantMap failedItem;
+    bool foundFailedItem = false;
+    if (!cleanFailedGuid.isEmpty()) {
+        for (int i = m_messages.size() - 1; i >= 0; --i) {
+            const QVariantMap cand = m_messages[i].toMap();
+            if (cand.value(QStringLiteral("guid")).toString() == cleanFailedGuid) {
+                failedItem = cand;
+                foundFailedItem = true;
+                break;
+            }
+        }
+        if (!foundFailedItem) {
+            const QVariantList &failedList = m_failedOptimisticMessages.value(canonicalGuid);
+            for (int i = failedList.size() - 1; i >= 0; --i) {
+                const QVariantMap cand = failedList[i].toMap();
+                if (cand.value(QStringLiteral("guid")).toString() == cleanFailedGuid) {
+                    failedItem = cand;
+                    foundFailedItem = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    QJsonObject cachedFailedObj;
+    if (!cleanFailedGuid.isEmpty()) {
+        if (m_chatMessagesCache.contains(canonicalGuid) &&
+            m_chatMessagesCache.value(canonicalGuid).contains(cleanFailedGuid)) {
+            cachedFailedObj = m_chatMessagesCache.value(canonicalGuid).value(cleanFailedGuid);
+        } else {
+            for (const QString &sg : m_chatSiblingGuids.value(canonicalGuid)) {
+                if (m_chatMessagesCache.contains(sg) && m_chatMessagesCache.value(sg).contains(cleanFailedGuid)) {
+                    cachedFailedObj = m_chatMessagesCache.value(sg).value(cleanFailedGuid);
+                    break;
+                }
+            }
+        }
+    }
+
+    QString resolvedText = text.trimmed();
+    if (resolvedText.isEmpty() && foundFailedItem) {
+        resolvedText = failedItem.value(QStringLiteral("text")).toString().trimmed();
+    }
+    if (resolvedText.isEmpty() && !cachedFailedObj.isEmpty()) {
+        resolvedText = extractMessageText(cachedFailedObj).trimmed();
+    }
+
+    QString replyToGuid = foundFailedItem ? failedItem.value(QStringLiteral("replyToGuid")).toString().trimmed() : QString();
+    if (replyToGuid.isEmpty() && !cachedFailedObj.isEmpty()) {
+        replyToGuid = cachedFailedObj.value(QStringLiteral("threadOriginatorGuid")).toString().trimmed();
+    }
+
+    QString effectId = foundFailedItem ? failedItem.value(QStringLiteral("expressiveSendStyleId")).toString().trimmed() : QString();
+    if (effectId.isEmpty() && !cachedFailedObj.isEmpty()) {
+        effectId = cachedFailedObj.value(QStringLiteral("expressiveSendStyleId")).toString().trimmed();
+        if (effectId.isEmpty()) {
+            effectId = cachedFailedObj.value(QStringLiteral("expressive_send_style_id")).toString().trimmed();
+        }
+    }
+
+    auto resolveExistingLocalPath = [](const QString &raw) -> QString {
+        const QString s = raw.trimmed();
+        if (s.isEmpty()) return QString();
+        const QUrl u(s);
+        const QString p = u.isLocalFile() ? u.toLocalFile() : s;
+        QFileInfo fi(p);
+        return (fi.exists() && fi.isFile()) ? fi.absoluteFilePath() : QString();
+    };
+
+    QString localAttachmentPath;
+    bool hadAttachment = false;
+    if (foundFailedItem) {
+        hadAttachment = failedItem.value(QStringLiteral("hasImageAttachment")).toBool() ||
+                        failedItem.value(QStringLiteral("hasVideoAttachment")).toBool() ||
+                        failedItem.value(QStringLiteral("hasFileAttachment")).toBool() ||
+                        !failedItem.value(QStringLiteral("attachments")).toList().isEmpty() ||
+                        !failedItem.value(QStringLiteral("attachmentGuid")).toString().trimmed().isEmpty() ||
+                        !failedItem.value(QStringLiteral("attachmentLocalUrl")).toString().trimmed().isEmpty();
+        localAttachmentPath = resolveExistingLocalPath(failedItem.value(QStringLiteral("originalLocalPath")).toString());
+        if (localAttachmentPath.isEmpty()) {
+            localAttachmentPath = resolveExistingLocalPath(failedItem.value(QStringLiteral("attachmentLocalUrl")).toString());
+        }
+        if (localAttachmentPath.isEmpty()) {
+            const QVariantList atts = failedItem.value(QStringLiteral("attachments")).toList();
+            for (const QVariant &av : atts) {
+                const QVariantMap am = av.toMap();
+                localAttachmentPath = resolveExistingLocalPath(am.value(QStringLiteral("localUrl")).toString());
+                if (localAttachmentPath.isEmpty()) {
+                    localAttachmentPath = resolveExistingLocalPath(am.value(QStringLiteral("sourceUrl")).toString());
+                }
+                if (localAttachmentPath.isEmpty()) {
+                    const QString ag = am.value(QStringLiteral("guid")).toString().trimmed();
+                    if (!ag.isEmpty()) {
+                        localAttachmentPath = resolveExistingLocalPath(m_attachmentPaths.value(ag));
+                    }
+                }
+                if (!localAttachmentPath.isEmpty()) break;
+            }
+        }
+        if (localAttachmentPath.isEmpty()) {
+            const QString ag = failedItem.value(QStringLiteral("attachmentGuid")).toString().trimmed();
+            if (!ag.isEmpty()) {
+                localAttachmentPath = resolveExistingLocalPath(m_attachmentPaths.value(ag));
+            }
+        }
+    }
+    if (localAttachmentPath.isEmpty() && !cachedFailedObj.isEmpty()) {
+        const QJsonArray atts = cachedFailedObj.value(QStringLiteral("attachments")).toArray();
+        if (!atts.isEmpty()) hadAttachment = true;
+        for (const QJsonValue &av : atts) {
+            const QString ag = av.toObject().value(QStringLiteral("guid")).toString().trimmed();
+            if (!ag.isEmpty()) {
+                localAttachmentPath = resolveExistingLocalPath(m_attachmentPaths.value(ag));
+                if (!localAttachmentPath.isEmpty()) break;
+            }
+        }
+    }
+    if (localAttachmentPath.isEmpty() && !cleanFailedGuid.isEmpty()) {
+        localAttachmentPath = resolveExistingLocalPath(m_attachmentPaths.value(cleanFailedGuid));
+    }
+
+    if (localAttachmentPath.isEmpty() && resolvedText.isEmpty()) {
+        if (hadAttachment) {
+            emit toastMessage(QStringLiteral("⚠ Original attachment file is no longer available to retry"));
+        }
+        return;
+    }
+
+    // Remove the failed row before re-sending so we don't leave a duplicate bubble.
+    // For real chat.db-backed failed messages, also record a local tombstone so
+    // subsequent relay polls don't resurrect the superseded failed bubble.
+    if (!cleanFailedGuid.isEmpty()) {
+        removeFailedOptimisticMessage(canonicalGuid, cleanFailedGuid);
+        clearPendingDeliveryTrackingForGuid(cleanFailedGuid, true);
         if (m_chatMessagesCache.contains(canonicalGuid)) {
-            m_chatMessagesCache[canonicalGuid].remove(failedGuid);
+            m_chatMessagesCache[canonicalGuid].remove(cleanFailedGuid);
+        }
+        for (const QString &sg : m_chatSiblingGuids.value(canonicalGuid)) {
+            if (m_chatMessagesCache.contains(sg)) {
+                m_chatMessagesCache[sg].remove(cleanFailedGuid);
+            }
+        }
+        const bool isTempGuid = cleanFailedGuid.startsWith(QStringLiteral("temp-")) ||
+                                cleanFailedGuid.startsWith(QStringLiteral("bp-"));
+        if (!isTempGuid) {
+            m_deletedMessageGuids.insert(cleanFailedGuid);
+            saveDeletedMessagesFile();
+            saveMessagesCache();
         }
         if (canonicalGuid == m_selectedChatGuid) {
             for (int i = m_messages.size() - 1; i >= 0; --i) {
-                if (m_messages[i].toMap().value(QStringLiteral("guid")).toString() == failedGuid) {
+                if (m_messages[i].toMap().value(QStringLiteral("guid")).toString() == cleanFailedGuid) {
                     m_messages.removeAt(i);
                     emit messagesChanged();
                     break;
@@ -13805,7 +14072,12 @@ void Backend::resendMessage(const QString &chatGuid, const QString &failedGuid, 
             }
         }
     }
-    sendMessage(canonicalGuid, trimmed);
+
+    if (!localAttachmentPath.isEmpty()) {
+        sendAttachmentInternal(canonicalGuid, localAttachmentPath, resolvedText, false, sendChatGuid);
+    } else {
+        sendMessageInternal(canonicalGuid, resolvedText, replyToGuid, effectId, sendChatGuid);
+    }
 }
 
 void Backend::sendReaction(const QString &chatGuid, const QString &messageGuid, const QString &reaction) {
@@ -13998,6 +14270,7 @@ void Backend::deleteMessage(const QString &messageGuid, const QString &chatGuid)
 
     // 1. Record in persistent deleted set
     m_deletedMessageGuids.insert(resolvedMsgGuid);
+    removeFailedOptimisticMessage(QString(), resolvedMsgGuid);
     m_recentlySentMessageAtMs.remove(resolvedMsgGuid);
     m_pendingDeliveryMessages.remove(resolvedMsgGuid);
     m_pendingDeliveryAddedAtMs.remove(resolvedMsgGuid);
@@ -15299,7 +15572,7 @@ bool Backend::sendAttachment(const QString &chatGuid, const QString &filePath, c
     return sendAttachmentInternal(chatGuid, filePath, caption, false);
 }
 
-bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording) {
+bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording, const QString &sendChatGuidOverride) {
     const QString cleanCaption = caption.trimmed();
     if (chatGuid.isEmpty() || filePath.trimmed().isEmpty()) {
         if (!cleanCaption.isEmpty()) {
@@ -15308,7 +15581,9 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
         return false;
     }
     const QString canonicalGuid = resolveCanonicalChatGuid(chatGuid);
-    const QString sendChatGuid = resolveActiveSendChatGuid(canonicalGuid);
+    const QString sendChatGuid = sendChatGuidOverride.trimmed().isEmpty()
+                                     ? resolveActiveSendChatGuid(canonicalGuid)
+                                     : sendChatGuidOverride.trimmed();
     QFileInfo fi(filePath.trimmed());
     if (!fi.exists() || !fi.isFile()) {
         emit toastMessage(QStringLiteral("⚠ Attachment file is missing"));
@@ -15449,6 +15724,12 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
             --m_activeSendCount;
             emit sendingMessageChanged();
         }
+        QVariantMap failedCopy = optimistic;
+        failedCopy.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
+        failedCopy.insert(QStringLiteral("isFailed"), true);
+        failedCopy.insert(QStringLiteral("errorCode"), 4);
+        failedCopy.insert(QStringLiteral("metaBadgeText"),
+                          computeMetaBadgeText(failedCopy.value(QStringLiteral("timeText")).toString(), false, QString(), true));
         if (canonicalGuid == m_selectedChatGuid) {
             for (int i = 0; i < m_messages.size(); ++i) {
                 QVariantMap m = m_messages[i].toMap();
@@ -15456,12 +15737,16 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
                     m.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
                     m.insert(QStringLiteral("isFailed"), true);
                     m.insert(QStringLiteral("errorCode"), 4);
+                    m.insert(QStringLiteral("metaBadgeText"),
+                             computeMetaBadgeText(m.value(QStringLiteral("timeText")).toString(), false, QString(), true));
                     m_messages[i] = m;
+                    failedCopy = m;
                     emit messagesChanged();
                     break;
                 }
             }
         }
+        recordFailedOptimisticMessage(canonicalGuid, failedCopy);
         emit toastMessage(QStringLiteral("⚠ Failed to read attachment"));
         emit attachmentSendRejected(canonicalGuid, QStringList{absLocalPath}, cleanCaption);
         return false;
@@ -15479,7 +15764,7 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
     QPointer<QFile> uploadFile(file);
     QNetworkReply *reply = m_sendNam.post(req, multiPart);
     multiPart->setParent(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, uploadFile, canonicalGuid, tempGuid, nowMs, absLocalPath, mimeType, durationSeconds, waveformBars, trimmedCaption, isAud, ownedVoiceRecording]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, uploadFile, canonicalGuid, tempGuid, nowMs, absLocalPath, mimeType, durationSeconds, waveformBars, trimmedCaption, isAud, ownedVoiceRecording, optimistic]() {
         if (uploadFile && uploadFile->isOpen()) {
             uploadFile->close();
         }
@@ -15488,7 +15773,13 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
             --m_activeSendCount;
             emit sendingMessageChanged();
         }
-        auto markAttachmentFailed = [this, canonicalGuid, tempGuid]() {
+        auto markAttachmentFailed = [this, canonicalGuid, tempGuid, optimistic]() {
+            QVariantMap failedCopy = optimistic;
+            failedCopy.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
+            failedCopy.insert(QStringLiteral("isFailed"), true);
+            failedCopy.insert(QStringLiteral("errorCode"), 4);
+            failedCopy.insert(QStringLiteral("metaBadgeText"),
+                              computeMetaBadgeText(failedCopy.value(QStringLiteral("timeText")).toString(), false, QString(), true));
             if (canonicalGuid == m_selectedChatGuid) {
                 for (int i = 0; i < m_messages.size(); ++i) {
                     QVariantMap m = m_messages[i].toMap();
@@ -15496,12 +15787,16 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
                         m.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
                         m.insert(QStringLiteral("isFailed"), true);
                         m.insert(QStringLiteral("errorCode"), 4);
+                        m.insert(QStringLiteral("metaBadgeText"),
+                                 computeMetaBadgeText(m.value(QStringLiteral("timeText")).toString(), false, QString(), true));
                         m_messages[i] = m;
+                        failedCopy = m;
                         emit messagesChanged();
                         break;
                     }
                 }
             }
+            recordFailedOptimisticMessage(canonicalGuid, failedCopy);
             emit toastMessage(QStringLiteral("⚠ Failed to send attachment"));
         };
         if (reply->error() == QNetworkReply::NoError) {
@@ -15795,6 +16090,11 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
                     m.insert(QStringLiteral("receiptText"), finalReceipt);
                     m.insert(QStringLiteral("isFailed"), mergedErrCode != 0);
                     m.insert(QStringLiteral("errorCode"), mergedErrCode);
+                    m.insert(QStringLiteral("metaBadgeText"),
+                             computeMetaBadgeText(m.value(QStringLiteral("timeText")).toString(),
+                                                  m.value(QStringLiteral("isEdited")).toBool(),
+                                                  m.value(QStringLiteral("sendEffectLabel")).toString(),
+                                                  mergedErrCode != 0));
                 };
                 bool updatedOpt = false;
                 if (realIdx >= 0) {

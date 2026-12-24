@@ -1141,7 +1141,10 @@ private:
     void ensureVideoPoster(const QString &attachmentGuid, const QString &videoLocalPath, bool zeroSeekFallback = false);
     void applyVideoPosterPath(const QString &attachmentGuid, const QString &posterPath);
     void pumpAttachmentDownloadQueue();
-    bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording);
+    void sendMessageInternal(const QString &chatGuid, const QString &text, const QString &replyToGuid, const QString &effectId, const QString &sendChatGuidOverride = QString());
+    bool sendAttachmentInternal(const QString &chatGuid, const QString &filePath, const QString &caption, bool ownedVoiceRecording, const QString &sendChatGuidOverride = QString());
+    void recordFailedOptimisticMessage(const QString &canonicalGuid, const QVariantMap &failedMsg);
+    void removeFailedOptimisticMessage(const QString &canonicalGuid, const QString &failedGuid);
     QString resolveMergedOutgoingReceiptAndPending(const QString &canonicalGuid, const QString &realGuid, const QJsonObject &fallbackObj, int *outErrCode = nullptr);
     void fetchLinkPreview(const QString &msgGuid, const QString &url);
     void processIncomingMessages(const QJsonArray &messagesArray, bool isInitialLoad);
@@ -1483,6 +1486,7 @@ private:
 
     QList<ChatEntry> m_chats;
     QVariantList m_messages;
+    QHash<QString, QVariantList> m_failedOptimisticMessages;
     ChatListModel m_chatListModel;
     MessageListModel m_messageListModel;
     QHash<QString, QVariantList> m_demoChatMessages;
