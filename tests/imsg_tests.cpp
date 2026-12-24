@@ -17204,6 +17204,125 @@ private slots:
         QCOMPARE(b.messages().size(), 0);
     }
 
+    void testOversizedImageAutoResizeAnd413Retry() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QList<QByteArray> attachmentBodies;
+        QStringList attachmentFilenames;
+        int nextAttachmentStatus = 200;
+        int attachmentReqCount = 0;
+        int attSuccessSeq = 0;
+
+        QHash<QTcpSocket *, QByteArray> pendingBufs;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    QByteArray &buf = pendingBufs[sock];
+                    buf += sock->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n')) {
+                        if (h.trimmed().toLower().startsWith("content-length:")) {
+                            contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                        }
+                    }
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray rawReq = pendingBufs.take(sock);
+                    const QByteArray reqLine = rawReq.split('\n').value(0).trimmed();
+                    const QByteArray reqBody = rawReq.mid(hdrEnd + 4, contentLen);
+
+                    QByteArray status = "200 OK";
+                    QByteArray respBody = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+
+                    if (reqLine.contains("/api/v1/message/attachment")) {
+                        ++attachmentReqCount;
+                        attachmentBodies.append(reqBody);
+                        const int fnPos = reqBody.indexOf("filename=\"");
+                        if (fnPos >= 0) {
+                            const int fnStart = fnPos + 10;
+                            const int fnEnd = reqBody.indexOf('"', fnStart);
+                            attachmentFilenames.append(QString::fromUtf8(reqBody.mid(fnStart, fnEnd - fnStart)));
+                        } else {
+                            attachmentFilenames.append(QString());
+                        }
+                        if (nextAttachmentStatus == 413) {
+                            nextAttachmentStatus = 200;
+                            status = "413 Payload Too Large";
+                            respBody = "{\"status\":413,\"error\":\"payload_too_large\"}";
+                        } else {
+                            ++attSuccessSeq;
+                            QJsonObject msg{
+                                {QStringLiteral("guid"), QStringLiteral("srv-att-resize-%1").arg(attSuccessSeq)},
+                                {QStringLiteral("isFromMe"), true},
+                                {QStringLiteral("isSent"), true},
+                                {QStringLiteral("isDelivered"), true},
+                                {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("dateDelivered"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("error"), 0}
+                            };
+                            respBody = QJsonDocument(QJsonObject{{QStringLiteral("status"), 200}, {QStringLiteral("data"), msg}}).toJson(QJsonDocument::Compact);
+                        }
+                    }
+
+                    sock->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                                + QByteArray::number(respBody.size()) + "\r\nConnection: close\r\n\r\n" + respBody);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_img_resize.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_img_resize.json")));
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()), QString(), QStringLiteral("pw"));
+
+        const QString chatGuid = QStringLiteral("iMessage;-;+15555550195");
+        b.ingestChatsMetadataForTest(QJsonArray{
+            QJsonObject{{QStringLiteral("guid"), chatGuid}, {QStringLiteral("displayName"), QStringLiteral("Resize Test")}, {QStringLiteral("style"), 45}}
+        });
+        b.selectChat(chatGuid);
+
+        // Generate an incompressible ~1 MiB PNG
+        QImage bigImg(600, 600, QImage::Format_RGB32);
+        quint32 rng = 0x12345678u;
+        for (int y = 0; y < bigImg.height(); ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(bigImg.scanLine(y));
+            for (int x = 0; x < bigImg.width(); ++x) {
+                rng = rng * 1664525u + 1013904223u;
+                line[x] = qRgb((rng >> 16) & 0xFF, (rng >> 8) & 0xFF, rng & 0xFF);
+            }
+        }
+        const QString bigPngPath = tempDir.filePath(QStringLiteral("huge_photo.png"));
+        QVERIFY(bigImg.save(bigPngPath, "PNG"));
+        const qint64 origPngSize = QFileInfo(bigPngPath).size();
+        QVERIFY(origPngSize > 200 * 1024);
+
+        // 1. Proactive auto-resize before upload when exceeding cap
+        b.setMaxImageUploadBytesForTest(35 * 1024);
+        QVERIFY(b.sendAttachment(chatGuid, bigPngPath, QStringLiteral("Auto resized")));
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QCOMPARE(attachmentReqCount, 1);
+        QVERIFY(attachmentFilenames.last().endsWith(QStringLiteral(".jpg")));
+        QVERIFY(attachmentBodies.last().size() < origPngSize);
+        QVERIFY(attachmentBodies.last().size() <= 35 * 1024 + 2048);
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), false);
+
+        // 2. HTTP 413 Payload Too Large triggers automatic smaller-resize retry instead of Not Delivered
+        b.setMaxImageUploadBytesForTest(10 * 1024 * 1024);
+        nextAttachmentStatus = 413;
+        QVERIFY(b.sendAttachment(chatGuid, bigPngPath, QString()));
+        QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 3, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QVERIFY(attachmentBodies.at(2).size() < attachmentBodies.at(1).size());
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), false);
+    }
+
 };
 
 QTEST_MAIN(ImsgTests)
