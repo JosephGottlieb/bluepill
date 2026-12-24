@@ -14183,6 +14183,8 @@ class BluePillTunnelClient:
         local_url: str = "http://127.0.0.1:1235",
         local_password: str = "",
         heartbeat_interval: float = 15.0,
+        read_timeout: Optional[float] = None,
+        backoff_reset_after: float = 10.0,
         insecure_tls: bool = False,
         insecure_local_tls: bool = True,
         logger: Optional[logging.Logger] = None,
@@ -14193,6 +14195,12 @@ class BluePillTunnelClient:
         self.local_url = local_url.strip().rstrip("/")
         self.local_password = local_password
         self.heartbeat_interval = heartbeat_interval
+        self.read_timeout = (
+            float(read_timeout)
+            if read_timeout is not None
+            else max(30.0, float(heartbeat_interval) * 2.5)
+        )
+        self.backoff_reset_after = max(0.0, float(backoff_reset_after))
         self.insecure_tls = insecure_tls
         self.insecure_local_tls = insecure_local_tls
         self.logger = logger or logging.getLogger("bluepill-relay")
@@ -14200,6 +14208,8 @@ class BluePillTunnelClient:
         self._stop_event = threading.Event()
         self._send_lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
+        self._connected_at: Optional[float] = None
+        self._last_rx: float = 0.0
         self._supports_chunked_res: bool = False
         self._max_ws_bytes: int = 15_728_640
         self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="bp-relay-http")
@@ -14291,6 +14301,9 @@ class BluePillTunnelClient:
             sock.close()
             raise ConnectionError("Invalid Sec-WebSocket-Accept from server")
 
+        # Keep tunnel socket in blocking mode so concurrent SSLSocket recv()/sendall()
+        # does not trigger macOS O_NONBLOCK EAGAIN (Errno 35). Read liveness is
+        # enforced by the last_rx watchdog in _heartbeat_loop().
         sock.settimeout(None)
         if leftover:
             return _BufferedSocket(sock, bytes(leftover))  # type: ignore[return-value]
@@ -14541,29 +14554,74 @@ class BluePillTunnelClient:
         except OSError as exc:
             self.logger.debug("[relay] Failed to send http_res %s: %s", req_id, exc)
 
-    def _heartbeat_loop(self, sock: socket.socket, conn_closed: threading.Event) -> None:
+    def _heartbeat_loop(
+        self,
+        sock: socket.socket,
+        conn_closed: threading.Event,
+        read_timed_out: Optional[threading.Event] = None,
+    ) -> None:
+        next_hb_at = 0.0
+        poll_interval = self.heartbeat_interval
+        if self.read_timeout > 0:
+            poll_interval = min(self.heartbeat_interval, max(0.05, self.read_timeout / 3.0))
         while not self._stop_event.is_set() and not conn_closed.is_set():
-            local_ok, server_version, latency_ms = self._probe_local()
-            hb = {
-                "type": "heartbeat",
-                "local_ok": local_ok,
-                "server_version": server_version or VERSION,
-                "latency_ms": latency_ms,
-            }
-            try:
-                self._send_json(sock, hb)
-            except OSError:
-                break
-            conn_closed.wait(self.heartbeat_interval)
+            now = time.monotonic()
+            if now >= next_hb_at:
+                local_ok, server_version, latency_ms = self._probe_local()
+                hb = {
+                    "type": "heartbeat",
+                    "local_ok": local_ok,
+                    "server_version": server_version or VERSION,
+                    "latency_ms": latency_ms,
+                }
+                try:
+                    self._send_json(sock, hb)
+                except OSError:
+                    break
+                next_hb_at = time.monotonic() + self.heartbeat_interval
+            if self.read_timeout > 0:
+                idle_s = time.monotonic() - self._last_rx
+                if idle_s >= self.read_timeout:
+                    self.logger.warning(
+                        "[relay] Tunnel read timeout (no frames received for %.1fs); closing socket to reconnect",
+                        idle_s,
+                    )
+                    if read_timed_out is not None:
+                        read_timed_out.set()
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    break
+            wait_s = poll_interval
+            if self.read_timeout > 0:
+                now_after = time.monotonic()
+                remaining_rx = self.read_timeout - (now_after - self._last_rx)
+                remaining_hb = next_hb_at - now_after
+                wait_s = max(0.01, min(poll_interval, max(0.01, remaining_rx), max(0.01, remaining_hb)))
+            conn_closed.wait(wait_s)
 
     def run_once(self) -> None:
+        self._connected_at = None
         sock = self._connect_ws()
+        now = time.monotonic()
+        self._connected_at = now
+        self._last_rx = now
         self._sock = sock
         self._supports_chunked_res = False
         self._max_ws_bytes = 15_728_640
         self.logger.info("[relay] Connected to %s -> forwarding to %s", self.url, self.local_url)
         conn_closed = threading.Event()
-        hb_thread = threading.Thread(target=self._heartbeat_loop, args=(sock, conn_closed), daemon=True)
+        read_timed_out = threading.Event()
+        hb_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(sock, conn_closed, read_timed_out),
+            daemon=True,
+        )
         hb_thread.start()
 
         fragments: List[bytes] = []
@@ -14571,6 +14629,7 @@ class BluePillTunnelClient:
         try:
             while not self._stop_event.is_set():
                 fin, opcode, payload = decode_ws_frame(sock)
+                self._last_rx = time.monotonic()
                 if opcode == WS_OPCODE_PING:
                     with self._send_lock:
                         sock.sendall(encode_ws_frame(payload, opcode=WS_OPCODE_PONG, mask=True))
@@ -14607,6 +14666,10 @@ class BluePillTunnelClient:
                             self._supports_chunked_res = bool(msg.get("supports_chunked_res", False))
                             if isinstance(msg.get("max_ws_bytes"), int) and msg["max_ws_bytes"] > 0:
                                 self._max_ws_bytes = int(msg["max_ws_bytes"])
+        except (EOFError, OSError):
+            if read_timed_out.is_set() and not self._stop_event.is_set():
+                raise TimeoutError("Relay tunnel read timeout") from None
+            raise
         finally:
             conn_closed.set()
             self._sock = None
@@ -14618,12 +14681,18 @@ class BluePillTunnelClient:
     def run_forever(self) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
+            self._connected_at = None
             try:
                 self.run_once()
                 backoff = 1.0
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
+                if (
+                    self._connected_at is not None
+                    and (time.monotonic() - self._connected_at) >= self.backoff_reset_after
+                ):
+                    backoff = 1.0
                 self.logger.warning("[relay] Tunnel disconnected (%s); reconnecting in %.1fs...", exc, backoff)
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2.0, 30.0)
@@ -20480,6 +20549,166 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
             frag_cli.stop()
             ft.join(timeout=3.0)
             frag_sock.close()
+
+        # Issue #150 (1): Bounded read_timeout exits run_once() on half-open/silent peer
+        default_rt_cli = BluePillTunnelClient(
+            url="wss://relay.example/tunnel/connect",
+            token="t",
+            heartbeat_interval=15.0,
+        )
+        assert default_rt_cli.read_timeout == 37.5, default_rt_cli.read_timeout
+        default_rt_cli.stop()
+        floor_rt_cli = BluePillTunnelClient(
+            url="wss://relay.example/tunnel/connect",
+            token="t",
+            heartbeat_interval=5.0,
+        )
+        assert floor_rt_cli.read_timeout == 30.0, floor_rt_cli.read_timeout
+        floor_rt_cli.stop()
+
+        ho_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ho_sock.bind(("127.0.0.1", 0))
+        ho_sock.listen(1)
+        ho_port = ho_sock.getsockname()[1]
+        ho_release = threading.Event()
+
+        def _ho_ws_srv() -> None:
+            conn, _ = ho_sock.accept()
+            with conn:
+                conn.settimeout(5.0)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    buf.extend(conn.recv(4096))
+                m_key = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", buf.decode("iso-8859-1"), re.I)
+                acc = compute_ws_accept_key(m_key.group(1).strip()) if m_key else ""
+                conn.sendall(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+                )
+                decode_ws_frame(conn)
+                ho_release.wait(5.0)
+
+        ho_srv_t = threading.Thread(target=_ho_ws_srv, daemon=True)
+        ho_srv_t.start()
+        ho_log = logging.getLogger("bluepill-selftest-quiet")
+        ho_log.setLevel(logging.CRITICAL + 1)
+        ho_log.propagate = False
+        ho_cli = BluePillTunnelClient(
+            url=f"ws://127.0.0.1:{ho_port}/tunnel/connect",
+            token="t",
+            local_url="http://127.0.0.1:1",
+            heartbeat_interval=60.0,
+            read_timeout=0.25,
+            logger=ho_log,
+        )
+        observed_timeouts: List[Optional[float]] = []
+        orig_connect_ws = ho_cli._connect_ws
+
+        def _tracked_connect_ws(timeout_s: float = 15.0) -> socket.socket:
+            s = orig_connect_ws(timeout_s=timeout_s)
+            observed_timeouts.append(s.gettimeout())
+            return s
+
+        ho_cli._connect_ws = _tracked_connect_ws  # type: ignore[method-assign]
+        ho_exc: List[BaseException] = []
+
+        def _ho_run() -> None:
+            try:
+                ho_cli.run_once()
+            except BaseException as exc:
+                ho_exc.append(exc)
+
+        ho_cli_t = threading.Thread(target=_ho_run, daemon=True)
+        try:
+            ho_cli_t.start()
+            ho_cli_t.join(timeout=2.5)
+            assert observed_timeouts == [None], (
+                f"Expected blocking tunnel socket (gettimeout() is None) to avoid macOS EAGAIN, got {observed_timeouts!r}"
+            )
+            assert not ho_cli_t.is_alive(), "run_once() hung on half-open/silent peer instead of timing out"
+            assert ho_exc and isinstance(ho_exc[0], TimeoutError), f"Expected TimeoutError, got {ho_exc!r}"
+        finally:
+            ho_release.set()
+            ho_cli.stop()
+            ho_cli_t.join(timeout=2.0)
+            ho_srv_t.join(timeout=2.0)
+            ho_sock.close()
+
+        # Issue #150 (2): run_forever() resets reconnect backoff after a healthy connection
+        bo_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bo_sock.bind(("127.0.0.1", 0))
+        bo_sock.listen(8)
+        bo_port = bo_sock.getsockname()[1]
+
+        def _bo_ws_srv() -> None:
+            for attempt in range(1, 9):
+                conn, _ = bo_sock.accept()
+                with conn:
+                    conn.settimeout(5.0)
+                    if attempt in {6, 7}:
+                        buf = bytearray()
+                        while b"\r\n\r\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        m_key = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", buf.decode("iso-8859-1"), re.I)
+                        acc = compute_ws_accept_key(m_key.group(1).strip()) if m_key else ""
+                        conn.sendall(
+                            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+                        )
+                        if attempt == 7:
+                            try:
+                                decode_ws_frame(conn)
+                            except Exception:
+                                pass
+                            time.sleep(0.15)
+                        # Abrupt TCP close without WS CLOSE frame -> EOFError in run_once()
+                    # Attempts 1..5 and 8 close immediately during handshake
+
+        class _RecordingStopEvent:
+            def __init__(self, stop_after: int) -> None:
+                self._ev = threading.Event()
+                self.waits: List[float] = []
+                self._stop_after = stop_after
+
+            def is_set(self) -> bool:
+                return self._ev.is_set()
+
+            def set(self) -> None:
+                self._ev.set()
+
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                if timeout is not None:
+                    self.waits.append(float(timeout))
+                if len(self.waits) >= self._stop_after:
+                    self._ev.set()
+                return self._ev.is_set()
+
+        bo_srv_t = threading.Thread(target=_bo_ws_srv, daemon=True)
+        bo_srv_t.start()
+        bo_log = logging.getLogger("bluepill-selftest-quiet")
+        bo_log.setLevel(logging.CRITICAL + 1)
+        bo_log.propagate = False
+        bo_cli = BluePillTunnelClient(
+            url=f"ws://127.0.0.1:{bo_port}/tunnel/connect",
+            token="t",
+            local_url="http://127.0.0.1:1",
+            heartbeat_interval=60.0,
+            read_timeout=2.0,
+            backoff_reset_after=0.1,
+            logger=bo_log,
+        )
+        rec_stop = _RecordingStopEvent(stop_after=8)
+        bo_cli._stop_event = rec_stop  # type: ignore[assignment]
+        try:
+            bo_cli.run_forever()
+            assert rec_stop.waits == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0], (
+                f"Expected backoff reset after healthy connection, got waits={rec_stop.waits}"
+            )
+        finally:
+            bo_cli.stop()
+            bo_srv_t.join(timeout=3.0)
+            bo_sock.close()
 
 
     # Deleted-message & Undo Send sync self-tests (synthetic IDs only, zero PII)
