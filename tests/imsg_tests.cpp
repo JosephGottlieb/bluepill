@@ -17101,7 +17101,8 @@ private slots:
         QCOMPARE(b.messages().first().toMap().value(QStringLiteral("guid")).toString(), failedOptGuid);
         QCOMPARE(b.messages().first().toMap().value(QStringLiteral("isFailed")).toBool(), true);
 
-        // Retry it — must preserve replyToGuid and effectId and remove old failed bubble
+        // Retry it (including rapid duplicate click) — must send once, preserve replyToGuid and effectId, and remove old failed bubble
+        b.resendMessage(chatA, failedOptGuid, QStringLiteral("Retry me with effect"));
         b.resendMessage(chatA, failedOptGuid, QStringLiteral("Retry me with effect"));
         QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
         QCOMPARE(textSendPayloads.size(), 2);
@@ -17161,18 +17162,22 @@ private slots:
         QVERIFY(b.sendAttachment(chatA, imgPath, QString()));
         QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
         QCOMPARE(attachmentReqCount, 1);
+        QVERIFY(!b.messages().isEmpty());
         QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), true);
         QCOMPARE(b.messages().last().toMap().value(QStringLiteral("receiptText")).toString(), QStringLiteral("⚠ Not Delivered"));
         const QString failedAttGuid = b.messages().last().toMap().value(QStringLiteral("guid")).toString();
 
         // Must survive rebuild
         b.rebuildSelectedChatMessagesForTest();
+        QVERIFY(!b.messages().isEmpty());
         QCOMPARE(b.messages().last().toMap().value(QStringLiteral("guid")).toString(), failedAttGuid);
 
-        // Click Retry (empty text!)
+        // Click Retry (empty text!) — even if rebuildSelectedChatMessages runs right after upload
         b.resendMessage(chatA, failedAttGuid, QString());
         QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 2, 4000);
         QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        b.rebuildSelectedChatMessagesForTest();
+        QVERIFY(!b.messages().isEmpty());
         QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), false);
         bool oldFailedAttStillPresent = false;
         for (const QVariant &v : b.messages()) {
@@ -17181,6 +17186,22 @@ private slots:
             }
         }
         QVERIFY(!oldFailedAttStillPresent);
+
+        // 2d. Deleting a chat clears retained failed optimistic messages for that chat
+        failNextTextSend = true;
+        b.sendMessage(chatB, QStringLiteral("Fail in chat B"), QString(), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        b.selectChat(chatB);
+        b.rebuildSelectedChatMessagesForTest();
+        QCOMPARE(b.messages().size(), 1);
+        b.deleteChat(chatB);
+        b.ingestChatsMetadataForTest(QJsonArray{
+            QJsonObject{{QStringLiteral("guid"), chatA}, {QStringLiteral("displayName"), QStringLiteral("Chat A")}, {QStringLiteral("style"), 45}},
+            QJsonObject{{QStringLiteral("guid"), chatB}, {QStringLiteral("displayName"), QStringLiteral("Chat B")}, {QStringLiteral("style"), 45}}
+        });
+        b.selectChat(chatB);
+        b.rebuildSelectedChatMessagesForTest();
+        QCOMPARE(b.messages().size(), 0);
     }
 
 };

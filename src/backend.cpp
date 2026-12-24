@@ -1162,6 +1162,8 @@ void Backend::setStateFilePath(const QString &path) {
     m_chats.clear();
     m_chatMessagesCache.clear();
     m_failedOptimisticMessages.clear();
+    m_retriedMessageGuids.clear();
+    m_retriedMessageGuidOrder.clear();
     m_seenMessageGuids.clear();
     m_notifiedMessageGuids.clear();
     m_pendingDeliveryMessages.clear();
@@ -13913,6 +13915,9 @@ void Backend::resendMessage(const QString &chatGuid, const QString &failedGuid, 
     const QString sendChatGuid = resolveActiveSendChatGuid(canonicalGuid);
 
     const QString cleanFailedGuid = failedGuid.trimmed();
+    if (!cleanFailedGuid.isEmpty() && m_retriedMessageGuids.contains(cleanFailedGuid)) {
+        return;
+    }
     QVariantMap failedItem;
     bool foundFailedItem = false;
     if (!cleanFailedGuid.isEmpty()) {
@@ -14045,6 +14050,14 @@ void Backend::resendMessage(const QString &chatGuid, const QString &failedGuid, 
     // For real chat.db-backed failed messages, also record a local tombstone so
     // subsequent relay polls don't resurrect the superseded failed bubble.
     if (!cleanFailedGuid.isEmpty()) {
+        m_retriedMessageGuids.insert(cleanFailedGuid);
+        m_retriedMessageGuidOrder.append(cleanFailedGuid);
+        while (m_retriedMessageGuidOrder.size() > 200) {
+            const QString oldest = m_retriedMessageGuidOrder.takeFirst();
+            if (!m_retriedMessageGuidOrder.contains(oldest)) {
+                m_retriedMessageGuids.remove(oldest);
+            }
+        }
         removeFailedOptimisticMessage(canonicalGuid, cleanFailedGuid);
         clearPendingDeliveryTrackingForGuid(cleanFailedGuid, true);
         if (m_chatMessagesCache.contains(canonicalGuid)) {
@@ -14677,6 +14690,13 @@ void Backend::deleteChat(const QString &chatGuid) {
         const QString pendCg = m_pendingDeliveryMessages.value(pendKey);
         if (pendCg == targetGuid || isSameConversation(pendCg, targetGuid)) {
             clearPendingDeliveryTrackingForGuid(pendKey, true);
+        }
+    }
+    for (auto failIt = m_failedOptimisticMessages.begin(); failIt != m_failedOptimisticMessages.end();) {
+        if (failIt.key() == targetGuid || isSameConversation(failIt.key(), targetGuid)) {
+            failIt = m_failedOptimisticMessages.erase(failIt);
+        } else {
+            ++failIt;
         }
     }
     m_chatMessageOffset.remove(targetGuid);
@@ -15913,16 +15933,14 @@ bool Backend::sendAttachmentInternal(const QString &chatGuid, const QString &fil
                         uploadObj.insert(QStringLiteral("isDelivered"), false);
                     }
                 }
-                if (uploadObj.value(QStringLiteral("pending")).toBool(false) || (sendErrCode != 0)) {
-                    if (extractMessageText(uploadObj).trimmed().isEmpty() && !trimmedCaption.isEmpty()) {
-                        uploadObj.insert(QStringLiteral("text"), trimmedCaption);
-                    }
-                    if (uploadObj.value(QStringLiteral("dateCreated")).toVariant().toLongLong() <= 0) {
-                        uploadObj.insert(QStringLiteral("dateCreated"), nowMs);
-                    }
-                    if (uploadObj.value(QStringLiteral("attachments")).toArray().isEmpty()) {
-                        uploadObj.insert(QStringLiteral("attachments"), QJsonArray{makeFallbackAttachment(tempGuid)});
-                    }
+                if (extractMessageText(uploadObj).trimmed().isEmpty() && !trimmedCaption.isEmpty()) {
+                    uploadObj.insert(QStringLiteral("text"), trimmedCaption);
+                }
+                if (uploadObj.value(QStringLiteral("dateCreated")).toVariant().toLongLong() <= 0) {
+                    uploadObj.insert(QStringLiteral("dateCreated"), nowMs);
+                }
+                if (uploadObj.value(QStringLiteral("attachments")).toArray().isEmpty()) {
+                    uploadObj.insert(QStringLiteral("attachments"), QJsonArray{makeFallbackAttachment(tempGuid)});
                 }
                 cacheMessageForChat(canonicalGuid, uploadObj);
                 if (m_chatMessagesCache.contains(canonicalGuid) &&

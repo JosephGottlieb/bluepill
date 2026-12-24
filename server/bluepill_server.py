@@ -12486,6 +12486,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     const pendingMessagesByChat = {};
     const failedMessagesByChat = {};
     const retriedFailedGuids = new Set();
+    const inFlightRetryKeys = new Set();
     const liveMsgsByChat = {};
     const knownConfirmedGuidsByChat = {};
     const knownConfirmedTempGuidsByChat = {};
@@ -12882,6 +12883,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         retryBtn.textContent = '↻ Retry';
         retryBtn.onclick = (e) => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          if (retryBtn.disabled) return;
+          retryBtn.disabled = true;
           return retryMsg(m, guid);
         };
         meta.appendChild(retryBtn);
@@ -13123,7 +13126,16 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           extraLive.push(lm);
         }
       }
-      const mergedMsgs = msgs.concat(extraLive).filter(m => !(m && m.guid && retriedFailedGuids.has(m.guid))).sort((a, b) => {
+      const mergedMsgs = msgs.concat(extraLive).filter(m => {
+        if (m && m.guid && retriedFailedGuids.has(m.guid)) {
+          if (!(m.error > 0)) {
+            retriedFailedGuids.delete(m.guid);
+            return true;
+          }
+          return false;
+        }
+        return true;
+      }).sort((a, b) => {
         const dc = Number((a && a.dateCreated) || 0) - Number((b && b.dateCreated) || 0);
         if (dc !== 0) return dc;
         return Number((a && a.originalROWID) || 0) - Number((b && b.originalROWID) || 0);
@@ -13195,7 +13207,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     async function dispatchTextMessage(submittedChat, submittedText, effectId = '', opts = {}) {
       if (!submittedText || !submittedChat) return false;
       const clientTempGuid = 'web-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-      if (effectId) playWebEffect(effectId);
+      const selectedMessageGuid = (opts && opts.selectedMessageGuid) ? String(opts.selectedMessageGuid) : '';
       const recordLocalFailure = (errMsg) => {
         const failedObj = {
           guid: clientTempGuid,
@@ -13206,9 +13218,11 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           pending: false,
           dateCreated: Date.now(),
           expressiveSendStyleId: effectId || '',
+          replyToGuid: selectedMessageGuid,
+          threadOriginatorGuid: selectedMessageGuid,
         };
         const flist = failedMessagesByChat[submittedChat] || [];
-        failedMessagesByChat[submittedChat] = flist.filter(fm => !msgMatches(fm, failedObj)).concat([failedObj]);
+        failedMessagesByChat[submittedChat] = flist.filter(fm => !msgMatches(fm, failedObj)).concat([failedObj]).slice(-50);
         if (activeChatGuid === submittedChat) {
           upsertMessageInPane(failedObj, submittedChat);
         }
@@ -13217,16 +13231,19 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         }
       };
       try {
+        const reqPayload = {chatGuid: submittedChat, message: submittedText, tempGuid: clientTempGuid, effectId: effectId};
+        if (selectedMessageGuid) reqPayload.selectedMessageGuid = selectedMessageGuid;
         const resp = await fetch(apiUrl('/api/v1/message/text'), {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({chatGuid: submittedChat, message: submittedText, tempGuid: clientTempGuid, effectId: effectId})
+          body: JSON.stringify(reqPayload)
         });
         const j = await resp.json().catch(() => ({}));
         if (!resp.ok || (j.status && j.status !== 200)) {
           recordLocalFailure(j.error || j.message || ('Send failed (HTTP ' + resp.status + ')'));
           return false;
         }
+        if (effectId) playWebEffect(effectId);
         const sentMsg = (j && j.data) ? Object.assign({}, j.data) : null;
         if (sentMsg && sentMsg.pending === true) {
           if (!sentMsg.tempGuid) sentMsg.tempGuid = clientTempGuid;
@@ -13293,32 +13310,50 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       if (!targetChat || !text) return;
       const fg = (failedMsg && failedMsg.guid) || '';
       const ft = (failedMsg && failedMsg.tempGuid) || '';
-      if (failedMessagesByChat[targetChat]) {
-        const kept = failedMessagesByChat[targetChat].filter(fm => !msgMatches(fm, failedMsg));
-        if (kept.length) failedMessagesByChat[targetChat] = kept;
-        else delete failedMessagesByChat[targetChat];
+      const retryKey = fg || ft;
+      if (retryKey) {
+        if (inFlightRetryKeys.has(retryKey)) return;
+        inFlightRetryKeys.add(retryKey);
       }
-      if (liveMsgsByChat[targetChat]) {
-        liveMsgsByChat[targetChat] = liveMsgsByChat[targetChat].filter(lm => !msgMatches(lm, failedMsg));
-      }
-      if (fg && !fg.startsWith('web-') && !fg.startsWith('temp-')) {
-        retriedFailedGuids.add(fg);
-      }
-      if (targetChat === activeChatGuid) {
-        const pane = document.getElementById('messagesPane');
-        if (pane && Array.isArray(pane.children)) {
-          const existing = Array.from(pane.children).find(el => {
-            const eg = (el && el.dataset && el.dataset.guid) || '';
-            const et = (el && el.dataset && el.dataset.tempGuid) || '';
-            return (fg && eg === fg) || (ft && (et === ft || eg === ft));
-          });
-          if (existing) {
-            if (typeof pane.removeChild === 'function') pane.removeChild(existing);
-            else if (typeof existing.remove === 'function') existing.remove();
+      try {
+        if (failedMessagesByChat[targetChat]) {
+          const kept = failedMessagesByChat[targetChat].filter(fm => !msgMatches(fm, failedMsg));
+          if (kept.length) failedMessagesByChat[targetChat] = kept;
+          else delete failedMessagesByChat[targetChat];
+        }
+        if (liveMsgsByChat[targetChat]) {
+          liveMsgsByChat[targetChat] = liveMsgsByChat[targetChat].filter(lm => !msgMatches(lm, failedMsg));
+        }
+        if (fg && !fg.startsWith('web-') && !fg.startsWith('temp-')) {
+          retriedFailedGuids.add(fg);
+          while (retriedFailedGuids.size > 200) {
+            const oldest = retriedFailedGuids.values().next().value;
+            if (oldest === undefined) break;
+            retriedFailedGuids.delete(oldest);
           }
         }
+        if (targetChat === activeChatGuid) {
+          const pane = document.getElementById('messagesPane');
+          if (pane && pane.children) {
+            const existing = Array.from(pane.children).find(el => {
+              const eg = (el && el.dataset && el.dataset.guid) || '';
+              const et = (el && el.dataset && el.dataset.tempGuid) || '';
+              return (fg && eg === fg) || (ft && (et === ft || eg === ft));
+            });
+            if (existing) {
+              if (typeof pane.removeChild === 'function') pane.removeChild(existing);
+              else if (typeof existing.remove === 'function') existing.remove();
+            }
+          }
+        }
+        const replyGuid = (failedMsg && (failedMsg.replyToGuid || failedMsg.threadOriginatorGuid)) || '';
+        await dispatchTextMessage(targetChat, text, (failedMsg && failedMsg.expressiveSendStyleId) || '', {
+          isRetry: true,
+          selectedMessageGuid: replyGuid,
+        });
+      } finally {
+        if (retryKey) inFlightRetryKeys.delete(retryKey);
       }
-      await dispatchTextMessage(targetChat, text, (failedMsg && failedMsg.expressiveSendStyleId) || '', { isRetry: true });
     }
 
     if (apiKey || BASE_PATH.startsWith('/t/')) connectRelay();
@@ -18559,11 +18594,14 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
   assert.ok(r7RetryBtn && collectText(r7RetryBtn).includes('Retry'), 'Failed outgoing message missing Retry button');
 
   // 8b) Failed send renders Not Delivered + Retry button; clicking Retry resends and replaces failed bubble
+  //     (even when pane.children is an HTMLCollection-like non-Array, preserves replyToGuid, and debounces double-clicks)
   let retryAttemptCount = 0;
+  let lastRetryReqBody = null;
   fetchHandler = async (url, opts) => {
     if (String(url).includes('/api/v1/message/text')) {
       retryAttemptCount += 1;
       const body = JSON.parse(opts.body);
+      lastRetryReqBody = body;
       if (retryAttemptCount === 1) {
         return { ok: false, status: 500, json: async () => ({ status: 500, error: 'send_failed' }) };
       }
@@ -18590,15 +18628,34 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
     return { ok: true, json: async () => ({ status: 200, data: [] }) };
   };
   await sandbox.selectChat('chat-RetryWeb', 'Chat RetryWeb');
-  domMap.msgInput.value = 'Retry me in web UI';
-  await sandbox.sendMsg();
+  await sandbox.dispatchTextMessage('chat-RetryWeb', 'Retry me in web UI', '', { selectedMessageGuid: 'orig-reply-web-1' });
   assert.strictEqual(retryAttemptCount, 1);
   const failedWebEl = domMap.messagesPane.children.find(el => collectText(el).includes('Not Delivered'));
   assert.ok(failedWebEl, 'Failed Web UI send did not render Not Delivered');
   const webRetryBtn = findByClass(failedWebEl, 'retry-btn');
   assert.ok(webRetryBtn && typeof webRetryBtn.onclick === 'function', 'Failed Web UI send missing clickable Retry button');
-  await webRetryBtn.onclick({});
-  assert.strictEqual(retryAttemptCount, 2, 'Clicking Retry button did not resend');
+  // Simulate browser HTMLCollection (non-Array iterable) during retry DOM removal
+  const rawArrChildren = domMap.messagesPane.children;
+  const htmlCollProxy = {
+    length: rawArrChildren.length,
+    [Symbol.iterator]: function* () { yield* rawArrChildren; },
+  };
+  rawArrChildren.forEach((el, idx) => { htmlCollProxy[idx] = el; });
+  assert.strictEqual(Array.isArray(htmlCollProxy), false);
+  domMap.messagesPane.children = htmlCollProxy;
+  let removedFromHtmlCollection = 0;
+  const origRemoveChild = domMap.messagesPane.removeChild;
+  domMap.messagesPane.removeChild = (child) => {
+    removedFromHtmlCollection += 1;
+    const i = rawArrChildren.indexOf(child);
+    if (i >= 0) rawArrChildren.splice(i, 1);
+    domMap.messagesPane.children = rawArrChildren;
+  };
+  await Promise.all([webRetryBtn.onclick({}), webRetryBtn.onclick({})]);
+  domMap.messagesPane.removeChild = origRemoveChild;
+  assert.strictEqual(removedFromHtmlCollection, 1, 'Failed bubble was not removed from non-Array HTMLCollection');
+  assert.strictEqual(retryAttemptCount, 2, 'Clicking Retry button twice rapidly should only resend once');
+  assert.strictEqual(lastRetryReqBody && lastRetryReqBody.selectedMessageGuid, 'orig-reply-web-1', 'Web UI retry lost reply context');
   assert.ok(domMap.messagesPane.children.some(el => el.dataset.guid === 'web-retried-ok-1'), 'Retried message not rendered');
   assert.ok(!domMap.messagesPane.children.some(el => collectText(el).includes('Not Delivered')), 'Stale Not Delivered bubble remained after retry');
 

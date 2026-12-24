@@ -1487,6 +1487,8 @@ private:
     QList<ChatEntry> m_chats;
     QVariantList m_messages;
     QHash<QString, QVariantList> m_failedOptimisticMessages;
+    QSet<QString> m_retriedMessageGuids;
+    QStringList m_retriedMessageGuidOrder;
     ChatListModel m_chatListModel;
     MessageListModel m_messageListModel;
     QHash<QString, QVariantList> m_demoChatMessages;
