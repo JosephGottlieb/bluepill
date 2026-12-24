@@ -6470,11 +6470,32 @@ end run
 
     MAX_OUTBOUND_IMAGE_BYTES = 10 * 1024 * 1024
 
+    @staticmethod
+    def _is_animated_image_file(abs_file_path: str, mime_type: str) -> bool:
+        if mime_type == "image/gif" or abs_file_path.lower().endswith(".gif"):
+            return True
+        try:
+            with open(abs_file_path, "rb") as fh:
+                head = fh.read(4096)
+        except OSError:
+            return False
+        if head.startswith((b"GIF87a", b"GIF89a")):
+            return True
+        if len(head) >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            if b"ANIM" in head[12:] or b"ANMF" in head[12:]:
+                return True
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            actl = head.find(b"acTL")
+            idat = head.find(b"IDAT")
+            if actl != -1 and (idat == -1 or actl < idat):
+                return True
+        return False
+
     def _resize_outbound_image_if_needed(
         self, abs_file_path: str, target_dir: str, safe_name: str, mime_type: str
     ) -> Tuple[str, str]:
         cap = int(getattr(self, "_max_outbound_image_bytes", self.MAX_OUTBOUND_IMAGE_BYTES) or self.MAX_OUTBOUND_IMAGE_BYTES)
-        if cap <= 0 or not mime_type.startswith("image/") or mime_type == "image/gif":
+        if cap <= 0 or not mime_type.startswith("image/") or self._is_animated_image_file(abs_file_path, mime_type):
             return abs_file_path, mime_type
         try:
             orig_size = os.path.getsize(abs_file_path)
@@ -6483,12 +6504,24 @@ end run
         if orig_size <= cap:
             return abs_file_path, mime_type
 
-        stem = os.path.splitext(safe_name)[0] or "image"
-        out_path = os.path.join(target_dir, f"{stem}_resized.jpg")
+        base_name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(safe_name or ""))
+        stem = (os.path.splitext(base_name)[0].lstrip(".") or "image")[:80]
+        real_target_dir = os.path.realpath(target_dir)
+        out_path = os.path.join(real_target_dir, f"{stem}_resized.jpg")
+        tmp_cand = os.path.join(real_target_dir, f".{stem}_cand.jpg")
+        try:
+            if os.path.commonpath([real_target_dir, os.path.abspath(out_path)]) != real_target_dir:
+                return abs_file_path, mime_type
+            if os.path.commonpath([real_target_dir, os.path.abspath(tmp_cand)]) != real_target_dir:
+                return abs_file_path, mime_type
+        except ValueError:
+            return abs_file_path, mime_type
+
         dim_steps = (4096, 3072, 2560, 2048, 1600, 1280, 960, 640, 480)
         quality_steps = (88, 78, 68, 56, 44)
         best_path = ""
         best_size = orig_size
+        accepted_out_path = False
 
         def _try_accept(cand_path: str) -> bool:
             nonlocal best_path, best_size
@@ -6498,16 +6531,15 @@ end run
                 return False
             if sz <= 0 or sz >= orig_size:
                 return False
-            if sz < best_size:
+            if sz < best_size or (sz <= cap and (not best_path or best_size > cap)):
                 try:
                     shutil.copyfile(cand_path, out_path)
                     best_path = out_path
                     best_size = sz
                 except OSError:
                     return False
-            return sz <= cap
+            return bool(best_path == out_path and best_size <= cap)
 
-        tmp_cand = os.path.join(target_dir, f".{stem}_cand.jpg")
         try:
             # 1) macOS built-in sips
             if sys.platform == "darwin" and shutil.which("sips"):
@@ -6531,11 +6563,10 @@ end run
                                     "[attachment] Auto-resized oversized image %s (%d -> %d bytes) via sips",
                                     safe_name, orig_size, best_size,
                                 )
+                                accepted_out_path = True
                                 return best_path, "image/jpeg"
                         except Exception:
                             pass
-                if best_path:
-                    return best_path, "image/jpeg"
 
             # 2) Pillow (if installed)
             try:
@@ -6561,9 +6592,8 @@ end run
                                     "[attachment] Auto-resized oversized image %s (%d -> %d bytes) via Pillow",
                                     safe_name, orig_size, best_size,
                                 )
+                                accepted_out_path = True
                                 return best_path, "image/jpeg"
-                if best_path:
-                    return best_path, "image/jpeg"
             except Exception:
                 pass
 
@@ -6592,17 +6622,20 @@ end run
                                     "[attachment] Auto-resized oversized image %s (%d -> %d bytes) via ffmpeg",
                                     safe_name, orig_size, best_size,
                                 )
+                                accepted_out_path = True
                                 return best_path, "image/jpeg"
                         except Exception:
                             pass
-                if best_path:
-                    return best_path, "image/jpeg"
+            if best_path:
+                accepted_out_path = True
+                return best_path, "image/jpeg"
         finally:
-            try:
-                if os.path.exists(tmp_cand):
-                    os.remove(tmp_cand)
-            except OSError:
-                pass
+            for cleanup_p in (tmp_cand,) + (() if accepted_out_path else (out_path,)):
+                try:
+                    if os.path.exists(cleanup_p):
+                        os.remove(cleanup_p)
+                except OSError:
+                    pass
 
         return abs_file_path, mime_type
 
@@ -18861,6 +18894,42 @@ const collectText = (el) => [el.textContent || '', ...(el.children || []).map(co
         assert fin_big and op_big == WS_OPCODE_TEXT and len(payload_big) == big_ws_len, (
             f"Expected >16 MiB WS frame to decode cleanly, got len={len(payload_big)}"
         )
+
+        # Verify _resize_outbound_image_if_needed preserves animated WebP / APNG / GIF and sanitizes path traversal
+        with tempfile.TemporaryDirectory(prefix="bp-img-resize-test-") as rdir:
+            anim_webp = os.path.join(rdir, "anim.webp")
+            with open(anim_webp, "wb") as wf:
+                wf.write(b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00ANIM" + b"\x00" * 4096)
+            assert engine._is_animated_image_file(anim_webp, "image/webp") is True
+            old_cap = getattr(engine, "_max_outbound_image_bytes", None)
+            try:
+                engine._max_outbound_image_bytes = 512
+                rp, rm = engine._resize_outbound_image_if_needed(anim_webp, rdir, "../../evil.webp", "image/webp")
+                assert rp == anim_webp and rm == "image/webp", f"Animated WebP must bypass resize: {rp}, {rm}"
+                apng_path = os.path.join(rdir, "anim.png")
+                with open(apng_path, "wb") as pf:
+                    pf.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x08acTL\x00\x00\x00\x02IDAT" + b"\x00" * 4096)
+                assert engine._is_animated_image_file(apng_path, "image/png") is True
+                rp2, rm2 = engine._resize_outbound_image_if_needed(apng_path, rdir, "../apng.png", "image/png")
+                assert rp2 == apng_path and rm2 == "image/png"
+                # Also exercise static image resize + orphan-free path containment when Pillow or ffmpeg is present
+                try:
+                    from PIL import Image as _PilImg  # type: ignore
+                    static_png = os.path.join(rdir, "big_static.png")
+                    _im = _PilImg.frombytes("RGB", (512, 512), os.urandom(512 * 512 * 3))
+                    _im.save(static_png, format="PNG")
+                    engine._max_outbound_image_bytes = 64 * 1024
+                    rp3, rm3 = engine._resize_outbound_image_if_needed(static_png, rdir, "../../big_static.png", "image/png")
+                    assert rm3 == "image/jpeg" and os.path.dirname(os.path.realpath(rp3)) == os.path.realpath(rdir)
+                    assert os.path.getsize(rp3) < os.path.getsize(static_png)
+                except ImportError:
+                    pass
+            finally:
+                if old_cap is None:
+                    if hasattr(engine, "_max_outbound_image_bytes"):
+                        delattr(engine, "_max_outbound_image_bytes")
+                else:
+                    engine._max_outbound_image_bytes = old_cap
 
         # Verify unencoded semicolons in chat GUIDs (e.g. from reverse proxies / FastAPI) are NOT truncated
         raw_del_req = urllib.request.Request(

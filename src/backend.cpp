@@ -15598,16 +15598,20 @@ struct PreparedImageUpload {
 };
 
 static QByteArray encodeImageAsJpeg(const QImage &src, int quality) {
+    if (src.isNull() || src.width() <= 0 || src.height() <= 0) return QByteArray();
     QImage toEncode = src;
     if (toEncode.hasAlphaChannel()) {
         QImage rgb(toEncode.size(), QImage::Format_RGB32);
+        if (rgb.isNull()) return QByteArray();
         rgb.fill(Qt::white);
-        QPainter painter(&rgb);
+        QPainter painter;
+        if (!painter.begin(&rgb)) return QByteArray();
         painter.drawImage(0, 0, toEncode);
         painter.end();
         toEncode = std::move(rgb);
     } else if (toEncode.format() != QImage::Format_RGB32 && toEncode.format() != QImage::Format_RGB888) {
         toEncode = toEncode.convertToFormat(QImage::Format_RGB32);
+        if (toEncode.isNull()) return QByteArray();
     }
     QByteArray out;
     QBuffer buf(&out);
@@ -15616,6 +15620,47 @@ static QByteArray encodeImageAsJpeg(const QImage &src, int quality) {
     writer.setQuality(qBound(25, quality, 95));
     if (!writer.write(toEncode)) return QByteArray();
     return out;
+}
+
+static bool isAnimatedOrGifImage(const QString &absLocalPath, const QFileInfo &fi, const QString &origMimeType) {
+    if (origMimeType.compare(QStringLiteral("image/gif"), Qt::CaseInsensitive) == 0 ||
+        fi.suffix().compare(QStringLiteral("gif"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    QFile f(absLocalPath);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QByteArray head = f.read(4096);
+        f.close();
+        if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) {
+            return true;
+        }
+        if (head.size() >= 16 && head.startsWith("RIFF") && head.mid(8, 4) == "WEBP") {
+            const QByteArray webpBody = head.mid(12);
+            if (webpBody.contains("ANIM") || webpBody.contains("ANMF")) {
+                return true;
+            }
+        }
+        if (head.startsWith("\x89PNG\r\n\x1a\n")) {
+            const qsizetype actlPos = head.indexOf("acTL");
+            const qsizetype idatPos = head.indexOf("IDAT");
+            if (actlPos >= 0 && (idatPos < 0 || actlPos < idatPos)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void pruneResizedUploadsDir(const QString &resizedDir) {
+    QDir dir(resizedDir);
+    if (!dir.exists()) return;
+    const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Time);
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-24 * 3600);
+    for (qsizetype i = 0; i < entries.size(); ++i) {
+        if (i >= 32 || entries.at(i).lastModified().toUTC() < cutoff) {
+            QFile::remove(entries.at(i).absoluteFilePath());
+        }
+    }
 }
 
 static PreparedImageUpload prepareImageForUpload(const QString &absLocalPath,
@@ -15631,6 +15676,9 @@ static PreparedImageUpload prepareImageForUpload(const QString &absLocalPath,
 
     QFileInfo fi(absLocalPath);
     if (!fi.exists() || !fi.isFile() || maxBytes <= 0 || fi.size() <= maxBytes) {
+        return res;
+    }
+    if (isAnimatedOrGifImage(absLocalPath, fi, origMimeType)) {
         return res;
     }
 
@@ -15677,6 +15725,7 @@ static PreparedImageUpload prepareImageForUpload(const QString &absLocalPath,
 
     const QString resizedDir = cacheBaseDir + QStringLiteral("/resized_uploads");
     QDir().mkpath(resizedDir);
+    pruneResizedUploadsDir(resizedDir);
     const QString stem = sanitizeCacheComponent(fi.completeBaseName(), 80);
     const QString outFileName = (stem.isEmpty() ? QStringLiteral("image") : stem) + QStringLiteral(".jpg");
     const QString uniq = QUuid::createUuid().toString(QUuid::WithoutBraces).left(12);

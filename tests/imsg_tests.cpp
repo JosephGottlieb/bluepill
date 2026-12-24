@@ -17288,8 +17288,8 @@ private slots:
         });
         b.selectChat(chatGuid);
 
-        // Generate an incompressible ~1 MiB PNG
-        QImage bigImg(600, 600, QImage::Format_RGB32);
+        // Generate an incompressible ~1.2 MiB PNG
+        QImage bigImg(640, 640, QImage::Format_RGB32);
         quint32 rng = 0x12345678u;
         for (int y = 0; y < bigImg.height(); ++y) {
             QRgb *line = reinterpret_cast<QRgb *>(bigImg.scanLine(y));
@@ -17303,14 +17303,17 @@ private slots:
         const qint64 origPngSize = QFileInfo(bigPngPath).size();
         QVERIFY(origPngSize > 200 * 1024);
 
-        // 1. Proactive auto-resize before upload when exceeding cap
-        b.setMaxImageUploadBytesForTest(35 * 1024);
+        // 1. Proactive auto-resize before upload when exceeding cap (and survives rebuildSelectedChatMessages)
+        b.setMaxImageUploadBytesForTest(65 * 1024);
         QVERIFY(b.sendAttachment(chatGuid, bigPngPath, QStringLiteral("Auto resized")));
         QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
         QCOMPARE(attachmentReqCount, 1);
+        QVERIFY(!attachmentFilenames.isEmpty());
         QVERIFY(attachmentFilenames.last().endsWith(QStringLiteral(".jpg")));
         QVERIFY(attachmentBodies.last().size() < origPngSize);
-        QVERIFY(attachmentBodies.last().size() <= 35 * 1024 + 2048);
+        QVERIFY(attachmentBodies.last().size() <= 65 * 1024 + 4096);
+        b.rebuildSelectedChatMessagesForTest();
+        QVERIFY(!b.messages().isEmpty());
         QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), false);
 
         // 2. HTTP 413 Payload Too Large triggers automatic smaller-resize retry instead of Not Delivered
@@ -17320,7 +17323,37 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 3, 5000);
         QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
         QVERIFY(attachmentBodies.at(2).size() < attachmentBodies.at(1).size());
+        b.rebuildSelectedChatMessagesForTest();
+        QVERIFY(!b.messages().isEmpty());
         QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), false);
+
+        // 3. GIF and animated WebP bypass JPEG conversion even when exceeding cap
+        const QString gifPath = tempDir.filePath(QStringLiteral("sample.gif"));
+        {
+            QFile gf(gifPath);
+            QVERIFY(gf.open(QIODevice::WriteOnly));
+            gf.write("GIF89a");
+            gf.write(QByteArray(24 * 1024, '\x21'));
+            gf.close();
+        }
+        const QString animWebpPath = tempDir.filePath(QStringLiteral("anim.webp"));
+        {
+            QFile wf(animWebpPath);
+            QVERIFY(wf.open(QIODevice::WriteOnly));
+            wf.write(QByteArrayLiteral("RIFF\x20\x60\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00ANIM"));
+            wf.write(QByteArray(24 * 1024, '\x00'));
+            wf.close();
+        }
+        b.setMaxImageUploadBytesForTest(4 * 1024);
+        QVERIFY(b.sendAttachment(chatGuid, gifPath, QString()));
+        QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 4, 4000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QCOMPARE(attachmentFilenames.last(), QStringLiteral("sample.gif"));
+
+        QVERIFY(b.sendAttachment(chatGuid, animWebpPath, QString()));
+        QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 5, 4000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QCOMPARE(attachmentFilenames.last(), QStringLiteral("anim.webp"));
     }
 
 };
