@@ -4979,6 +4979,8 @@ ApplicationWindow {
                         objectName: "messageDelegate"
                         readonly property string messageGuid: modelData.guid || ""
                         readonly property bool isFromMe: Boolean(modelData && modelData.isFromMe)
+                        readonly property bool isNotDelivered: Boolean(modelData && modelData.isFromMe && (modelData.isFailed || Number(modelData.errorCode || 0) !== 0 || (modelData.receiptText || "") === "⚠ Not Delivered"))
+                        readonly property bool canRetryMessage: Boolean(isNotDelivered && ((modelData.text || "").trim().length > 0 || modelData.hasImageAttachment || modelData.hasVideoAttachment || modelData.hasFileAttachment || (modelData.attachments && modelData.attachments.length > 0) || (modelData.attachmentLocalUrl || "").length > 0 || (modelData.attachmentGuid || "").length > 0))
                         property bool invisibleInkRevealed: false
                         readonly property bool isGreenService: Boolean(modelData.isGreenBubble || modelData.service === "RCS" || modelData.service === "SMS" || (!modelData.service && root.selectedChatIsGreen))
                         readonly property bool isInvisibleInkMsg: (modelData.expressiveEffect === "🕵️ Invisible Ink") || ((modelData.sendEffectLabel || "").toLowerCase().indexOf("invisible ink") !== -1)
@@ -5488,6 +5490,51 @@ ApplicationWindow {
                                         }
 
                                         // Vertical Action Menu Rows
+                                        Rectangle {
+                                            id: retryMsgMenuBtn
+                                            objectName: "retryMsgMenuBtn"
+                                            visible: msgDelegate.canRetryMessage
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 30
+                                            implicitHeight: 30
+                                            radius: 6
+                                            color: retryMenuMouse.containsMouse ? Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.24) : "transparent"
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 8
+                                                anchors.rightMargin: 8
+                                                spacing: 8
+                                                Text {
+                                                    text: "↻"
+                                                    font.pixelSize: theme.fontSize
+                                                    font.bold: true
+                                                    color: theme.red
+                                                }
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: i18n.tr("Retry")
+                                                    font.pixelSize: theme.fontSize - 2
+                                                    font.bold: true
+                                                    color: theme.red
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: retryMenuMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                preventStealing: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    var mGuid = msgDelegate.modelData.guid || ""
+                                                    var mText = msgDelegate.modelData.text || ""
+                                                    root.clearActionMenu()
+                                                    backend.resendMessage(backend.selectedChatGuid, mGuid, mText)
+                                                }
+                                            }
+                                        }
+
                                         Rectangle {
                                             Layout.fillWidth: true
                                             Layout.preferredHeight: 30
@@ -7088,41 +7135,6 @@ ApplicationWindow {
                             }
                         }
 
-                        // Resend button for failed outgoing messages (macOS Messages-style)
-                        RowLayout {
-                            visible: Boolean(modelData.isFromMe && modelData.isFailed && (modelData.text || "").trim().length > 0)
-                            Layout.alignment: Qt.AlignRight
-                            Layout.topMargin: 2
-                            spacing: 6
-
-                            Rectangle {
-                                objectName: "resendMessageBtn"
-                                height: 24
-                                implicitWidth: resendLabel.implicitWidth + 16
-                                radius: 12
-                                color: resendMouse.containsMouse ? theme.red : Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.16)
-                                border.width: 1
-                                border.color: theme.red
-
-                                Text {
-                                    id: resendLabel
-                                    anchors.centerIn: parent
-                                    text: "↻ " + i18n.tr("Resend")
-                                    font.pixelSize: theme.fontSize - 3
-                                    font.bold: true
-                                    color: resendMouse.containsMouse ? "#ffffff" : theme.red
-                                }
-
-                                MouseArea {
-                                    id: resendMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: backend.resendMessage(backend.selectedChatGuid, modelData.guid || "", modelData.text || "")
-                                }
-                            }
-                        }
-
                         // "N Replies" under a message that started a thread
                         Text {
                             objectName: "threadRepliesLink"
@@ -7144,10 +7156,65 @@ ApplicationWindow {
                             }
                         }
 
+                        // Failed delivery status + Retry button for failed outgoing messages
+                        RowLayout {
+                            id: failedDeliveryRow
+                            objectName: "failedDeliveryRow"
+                            visible: msgDelegate.isNotDelivered
+                            Layout.alignment: Qt.AlignRight
+                            Layout.rightMargin: 26
+                            Layout.topMargin: 2
+                            spacing: 8
+
+                            Text {
+                                id: failedReceiptLabel
+                                objectName: "failedReceiptLabel"
+                                textFormat: Text.PlainText
+                                text: (modelData.receiptText && modelData.receiptText.length > 0)
+                                      ? modelData.receiptText
+                                      : ("⚠ " + i18n.tr("Not Delivered"))
+                                font.pixelSize: theme.fontSize - 2
+                                font.bold: true
+                                color: theme.red
+                            }
+
+                            Rectangle {
+                                id: resendMessageBtn
+                                objectName: "resendMessageBtn"
+                                visible: msgDelegate.canRetryMessage
+                                implicitWidth: resendLabel.implicitWidth + 16
+                                implicitHeight: 24
+                                Layout.preferredWidth: implicitWidth
+                                Layout.preferredHeight: 24
+                                radius: 12
+                                color: resendMouse.containsMouse ? theme.red : Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.16)
+                                border.width: 1
+                                border.color: theme.red
+
+                                Text {
+                                    id: resendLabel
+                                    objectName: "resendMessageLabel"
+                                    anchors.centerIn: parent
+                                    text: "↻ " + i18n.tr("Retry")
+                                    font.pixelSize: theme.fontSize - 3
+                                    font.bold: true
+                                    color: resendMouse.containsMouse ? "#ffffff" : theme.red
+                                }
+
+                                MouseArea {
+                                    id: resendMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.resendMessage(backend.selectedChatGuid, modelData.guid || "", modelData.text || "")
+                                }
+                            }
+                        }
+
                         // Delivered / Read Receipt under latest outgoing message
                         Text {
                             textFormat: Text.PlainText
-                            visible: (modelData.receiptText || "").length > 0
+                            visible: !msgDelegate.isNotDelivered && (modelData.receiptText || "").length > 0
                             Layout.alignment: Qt.AlignRight
                             Layout.rightMargin: 26
                             text: modelData.receiptText || ""
@@ -12238,6 +12305,46 @@ ApplicationWindow {
                                 wrapMode: Text.Wrap
                                 font.pixelSize: theme.fontSize - 1
                                 color: theme.foreground
+                            }
+                            RowLayout {
+                                visible: Boolean(threadItem.modelData.isFromMe && (threadItem.modelData.isFailed || Number(threadItem.modelData.errorCode || 0) !== 0 || (threadItem.modelData.receiptText || "") === "⚠ Not Delivered"))
+                                Layout.fillWidth: true
+                                Layout.topMargin: 2
+                                spacing: 8
+                                Text {
+                                    textFormat: Text.PlainText
+                                    text: "⚠ " + i18n.tr("Not Delivered")
+                                    font.pixelSize: theme.fontSize - 3
+                                    font.bold: true
+                                    color: theme.red
+                                }
+                                Rectangle {
+                                    objectName: "threadResendMessageBtn"
+                                    implicitWidth: threadRetryLbl.implicitWidth + 14
+                                    implicitHeight: 22
+                                    Layout.preferredWidth: implicitWidth
+                                    Layout.preferredHeight: 22
+                                    radius: 11
+                                    color: threadRetryMouse.containsMouse ? theme.red : Qt.rgba(theme.red.r, theme.red.g, theme.red.b, 0.16)
+                                    border.width: 1
+                                    border.color: theme.red
+                                    z: 5
+                                    Text {
+                                        id: threadRetryLbl
+                                        anchors.centerIn: parent
+                                        text: "↻ " + i18n.tr("Retry")
+                                        font.pixelSize: theme.fontSize - 3
+                                        font.bold: true
+                                        color: threadRetryMouse.containsMouse ? "#ffffff" : theme.red
+                                    }
+                                    MouseArea {
+                                        id: threadRetryMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: backend.resendMessage(backend.selectedChatGuid, threadItem.modelData.guid || "", threadItem.modelData.text || "")
+                                    }
+                                }
                             }
                             Text {
                                 visible: threadItem.isRoot

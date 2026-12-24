@@ -16763,7 +16763,7 @@ private slots:
         const qsizetype actionBarEnd = qml.indexOf(QStringLiteral("objectName: \"messageBubbleRect\""), actionBarStart);
         QVERIFY(actionBarStart > 0 && actionBarEnd > actionBarStart);
         const QString actionBarBlock = qml.mid(actionBarStart, actionBarEnd - actionBarStart);
-        QCOMPARE(actionBarBlock.count(QStringLiteral("preventStealing: true")), 10);
+        QCOMPARE(actionBarBlock.count(QStringLiteral("preventStealing: true")), 11);
 
         // 2. Runtime QML check: messageListView disables interactive while actionBar is open
         QTemporaryDir tempDir;
@@ -16872,6 +16872,336 @@ private slots:
             }
         }
         QVERIFY(sawReactionFailureToast);
+    }
+
+    void testFailedMessageRetry() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        // 1. QML visual geometry test: failed text AND failed attachment-only messages
+        //    must render visible non-zero-height Retry buttons and right-click Retry menu item.
+        {
+            Backend b(false);
+            b.setStateFilePath(tempDir.filePath(QStringLiteral("state_retry_qml.json")));
+            b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_retry_qml.json")));
+            b.loadDemoData();
+            QVERIFY(!b.chats().isEmpty());
+            const QString chatGuid = b.chats().first().toMap().value(QStringLiteral("guid")).toString();
+            b.selectChat(chatGuid);
+
+            QVariantMap failedText;
+            failedText.insert(QStringLiteral("guid"), QStringLiteral("fail-txt-1"));
+            failedText.insert(QStringLiteral("chatGuid"), chatGuid);
+            failedText.insert(QStringLiteral("senderName"), QStringLiteral("You"));
+            failedText.insert(QStringLiteral("text"), QStringLiteral("Hello that failed"));
+            failedText.insert(QStringLiteral("formattedText"), QStringLiteral("Hello that failed"));
+            failedText.insert(QStringLiteral("isFromMe"), true);
+            failedText.insert(QStringLiteral("isIMessage"), true);
+            failedText.insert(QStringLiteral("isFailed"), true);
+            failedText.insert(QStringLiteral("errorCode"), 4);
+            failedText.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
+            failedText.insert(QStringLiteral("metaBadgeText"), QStringLiteral("2:00 PM · ⚠ Not Delivered"));
+            failedText.insert(QStringLiteral("timeText"), QStringLiteral("2:00 PM"));
+            failedText.insert(QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch() - 2000);
+
+            QVariantMap failedImg;
+            failedImg.insert(QStringLiteral("guid"), QStringLiteral("fail-img-1"));
+            failedImg.insert(QStringLiteral("chatGuid"), chatGuid);
+            failedImg.insert(QStringLiteral("senderName"), QStringLiteral("You"));
+            failedImg.insert(QStringLiteral("text"), QString());
+            failedImg.insert(QStringLiteral("formattedText"), QString());
+            failedImg.insert(QStringLiteral("isFromMe"), true);
+            failedImg.insert(QStringLiteral("isIMessage"), true);
+            failedImg.insert(QStringLiteral("isFailed"), true);
+            failedImg.insert(QStringLiteral("errorCode"), 4);
+            failedImg.insert(QStringLiteral("hasImageAttachment"), true);
+            failedImg.insert(QStringLiteral("attachmentGuid"), QStringLiteral("temp-att-1"));
+            failedImg.insert(QStringLiteral("attachmentName"), QStringLiteral("photo.jpg"));
+            failedImg.insert(QStringLiteral("receiptText"), QStringLiteral("⚠ Not Delivered"));
+            failedImg.insert(QStringLiteral("metaBadgeText"), QStringLiteral("2:01 PM · ⚠ Not Delivered"));
+            failedImg.insert(QStringLiteral("timeText"), QStringLiteral("2:01 PM"));
+            failedImg.insert(QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch() - 1000);
+
+            b.setMessagesForTest(QVariantList{failedText, failedImg});
+
+            Theme theme;
+            Translator i18n;
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty(QStringLiteral("backend"), &b);
+            engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+            engine.rootContext()->setContextProperty(QStringLiteral("i18n"), &i18n);
+            engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            QQuickWindow *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(win != nullptr);
+            win->resize(1024, 720);
+            win->show();
+            QTest::qWait(120);
+
+            std::function<void(QQuickItem *, const QString &, QList<QQuickItem *> &)> collectVisual =
+                [&](QQuickItem *item, const QString &name, QList<QQuickItem *> &out) {
+                    if (!item) return;
+                    if (item->objectName() == name) out.append(item);
+                    for (QQuickItem *child : item->childItems()) collectVisual(child, name, out);
+                };
+
+            QList<QQuickItem *> retryBtns;
+            collectVisual(win->contentItem(), QStringLiteral("resendMessageBtn"), retryBtns);
+            int visibleSizedRetryBtns = 0;
+            for (QQuickItem *btn : retryBtns) {
+                if (btn->isVisible() && btn->height() >= 20.0 && btn->width() >= 40.0) {
+                    ++visibleSizedRetryBtns;
+                    QList<QQuickItem *> lbls;
+                    collectVisual(btn, QStringLiteral("resendMessageLabel"), lbls);
+                    QVERIFY(!lbls.isEmpty());
+                    QVERIFY(lbls.first()->property("text").toString().contains(QStringLiteral("Retry")));
+                }
+            }
+            QCOMPARE(visibleSizedRetryBtns, 2);
+
+            win->setProperty("pinnedActionMessageGuid", QStringLiteral("fail-txt-1"));
+            QCoreApplication::processEvents();
+            QList<QQuickItem *> menuBtns;
+            collectVisual(win->contentItem(), QStringLiteral("retryMsgMenuBtn"), menuBtns);
+            bool sawVisibleRetryMenu = false;
+            for (QQuickItem *mb : menuBtns) {
+                if (mb->isVisible() && mb->height() >= 24.0) {
+                    sawVisibleRetryMenu = true;
+                    break;
+                }
+            }
+            QVERIFY(sawVisibleRetryMenu);
+        }
+
+        // 2. Backend end-to-end: failed text retry (preserving replyToGuid & effectId, surviving chat switch),
+        //    merged iMessage/SMS routing on real chat.db failed message retry + tombstone suppression,
+        //    and attachment-only retry.
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        QList<QJsonObject> textSendPayloads;
+        bool failNextTextSend = true;
+        int nextAttachmentStatus = 500;
+        int attachmentReqCount = 0;
+        int textSuccessSeq = 0;
+        int attSuccessSeq = 0;
+        const QString realDbFailedGuid = QStringLiteral("real-db-failed-1");
+        const QString smsMergeCanon = QStringLiteral("iMessage;-;+15555550199");
+        const QString smsMergeSibling = QStringLiteral("SMS;-;+15555550199");
+
+        QHash<QTcpSocket *, QByteArray> pendingBufs;
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+            while (QTcpSocket *sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    QByteArray &buf = pendingBufs[sock];
+                    buf += sock->readAll();
+                    const int hdrEnd = buf.indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    qsizetype contentLen = 0;
+                    for (const QByteArray &h : buf.left(hdrEnd).split('\n')) {
+                        if (h.trimmed().toLower().startsWith("content-length:")) {
+                            contentLen = h.mid(h.indexOf(':') + 1).trimmed().toLongLong();
+                        }
+                    }
+                    if (buf.size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray rawReq = pendingBufs.take(sock);
+                    const QByteArray reqLine = rawReq.split('\n').value(0).trimmed();
+                    const QByteArray reqBody = rawReq.mid(hdrEnd + 4, contentLen);
+
+                    QByteArray status = "200 OK";
+                    QByteArray respBody = "{\"status\":200,\"message\":\"Success\",\"data\":[]}";
+
+                    if (reqLine.contains("/api/v1/message/text")) {
+                        const QJsonObject payload = QJsonDocument::fromJson(reqBody).object();
+                        textSendPayloads.append(payload);
+                        if (failNextTextSend) {
+                            failNextTextSend = false;
+                            status = "500 Internal Server Error";
+                            respBody = "{\"status\":500,\"error\":\"Message send failed\"}";
+                        } else {
+                            ++textSuccessSeq;
+                            QJsonObject msg{
+                                {QStringLiteral("guid"), QStringLiteral("srv-txt-ok-%1").arg(textSuccessSeq)},
+                                {QStringLiteral("tempGuid"), payload.value(QStringLiteral("tempGuid")).toString()},
+                                {QStringLiteral("text"), payload.value(QStringLiteral("message")).toString()},
+                                {QStringLiteral("isFromMe"), true},
+                                {QStringLiteral("isSent"), true},
+                                {QStringLiteral("isDelivered"), true},
+                                {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("dateDelivered"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("error"), 0}
+                            };
+                            respBody = QJsonDocument(QJsonObject{{QStringLiteral("status"), 200}, {QStringLiteral("data"), msg}}).toJson(QJsonDocument::Compact);
+                        }
+                    } else if (reqLine.contains("/api/v1/message/attachment")) {
+                        ++attachmentReqCount;
+                        const int curStatus = nextAttachmentStatus;
+                        if (curStatus != 200) {
+                            nextAttachmentStatus = 200;
+                            status = "500 Internal Server Error";
+                            respBody = "{\"status\":500,\"error\":\"attachment_send_failed\"}";
+                        } else {
+                            ++attSuccessSeq;
+                            QJsonObject msg{
+                                {QStringLiteral("guid"), QStringLiteral("srv-att-ok-%1").arg(attSuccessSeq)},
+                                {QStringLiteral("isFromMe"), true},
+                                {QStringLiteral("isSent"), true},
+                                {QStringLiteral("isDelivered"), true},
+                                {QStringLiteral("dateCreated"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("dateDelivered"), QDateTime::currentMSecsSinceEpoch()},
+                                {QStringLiteral("error"), 0}
+                            };
+                            respBody = QJsonDocument(QJsonObject{{QStringLiteral("status"), 200}, {QStringLiteral("data"), msg}}).toJson(QJsonDocument::Compact);
+                        }
+                    }
+
+                    sock->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                                + QByteArray::number(respBody.size()) + "\r\nConnection: close\r\n\r\n" + respBody);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+            }
+        });
+
+        Backend b(false);
+        b.setStateFilePath(tempDir.filePath(QStringLiteral("state_retry_e2e.json")));
+        b.setConfigFilePath(tempDir.filePath(QStringLiteral("config_retry_e2e.json")));
+        b.saveServerConfig(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()), QString(), QStringLiteral("pw"));
+
+        const QString chatA = QStringLiteral("iMessage;-;+15555550192");
+        const QString chatB = QStringLiteral("iMessage;-;+15555550193");
+        b.ingestChatsMetadataForTest(QJsonArray{
+            QJsonObject{{QStringLiteral("guid"), chatA}, {QStringLiteral("displayName"), QStringLiteral("Chat A")}, {QStringLiteral("style"), 45}},
+            QJsonObject{{QStringLiteral("guid"), chatB}, {QStringLiteral("displayName"), QStringLiteral("Chat B")}, {QStringLiteral("style"), 45}},
+            QJsonObject{
+                {QStringLiteral("guid"), smsMergeCanon},
+                {QStringLiteral("displayName"), QStringLiteral("Merged Contact")},
+                {QStringLiteral("style"), 45},
+                {QStringLiteral("siblingChatGuids"), QJsonArray{smsMergeCanon, smsMergeSibling}}
+            }
+        });
+        b.selectChat(chatA);
+
+        // 2a. Text send fails -> stays across chat switch -> retry succeeds & preserves reply + effect
+        const QString slamEffect = QStringLiteral("com.apple.MobileSMS.expressivesend.impact");
+        b.sendMessage(chatA, QStringLiteral("Retry me with effect"), QStringLiteral("reply-orig-1"), slamEffect);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        QCOMPARE(b.messages().size(), 1);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("isFailed")).toBool(), true);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("receiptText")).toString(), QStringLiteral("⚠ Not Delivered"));
+        QVERIFY(b.messages().first().toMap().value(QStringLiteral("metaBadgeText")).toString().contains(QStringLiteral("⚠ Not Delivered")));
+        const QString failedOptGuid = b.messages().first().toMap().value(QStringLiteral("guid")).toString();
+
+        // Switch away and back — failed optimistic message must NOT vanish
+        b.selectChat(chatB);
+        QCOMPARE(b.messages().size(), 0);
+        b.selectChat(chatA);
+        b.rebuildSelectedChatMessagesForTest();
+        QCOMPARE(b.messages().size(), 1);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("guid")).toString(), failedOptGuid);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("isFailed")).toBool(), true);
+
+        // Retry it (including rapid duplicate click) — must send once, preserve replyToGuid and effectId, and remove old failed bubble
+        b.resendMessage(chatA, failedOptGuid, QStringLiteral("Retry me with effect"));
+        b.resendMessage(chatA, failedOptGuid, QStringLiteral("Retry me with effect"));
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        QCOMPARE(textSendPayloads.size(), 2);
+        QCOMPARE(textSendPayloads.at(1).value(QStringLiteral("selectedMessageGuid")).toString(), QStringLiteral("reply-orig-1"));
+        QCOMPARE(textSendPayloads.at(1).value(QStringLiteral("effectId")).toString(), slamEffect);
+        QCOMPARE(b.messages().size(), 1);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("isFailed")).toBool(), false);
+        QCOMPARE(b.messages().first().toMap().value(QStringLiteral("guid")).toString(), QStringLiteral("srv-txt-ok-1"));
+
+        // 2b. Merged iMessage/SMS chat: retrying a real chat.db failed iMessage routes to healthy SMS sibling
+        //     and tombstones the old failed GUID so subsequent polls do not resurrect it.
+        b.selectChat(smsMergeCanon);
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QJsonObject okSmsMsg{
+            {QStringLiteral("guid"), QStringLiteral("sms-ok-1")},
+            {QStringLiteral("text"), QStringLiteral("Older SMS")},
+            {QStringLiteral("isFromMe"), false},
+            {QStringLiteral("dateCreated"), nowMs - 5000},
+            {QStringLiteral("originalChatGuid"), smsMergeSibling},
+            {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), smsMergeSibling}}}}
+        };
+        const QJsonObject failedImsg{
+            {QStringLiteral("guid"), realDbFailedGuid},
+            {QStringLiteral("text"), QStringLiteral("Failed over iMessage")},
+            {QStringLiteral("isFromMe"), true},
+            {QStringLiteral("error"), 4},
+            {QStringLiteral("dateCreated"), nowMs - 1000},
+            {QStringLiteral("originalChatGuid"), smsMergeCanon},
+            {QStringLiteral("chats"), QJsonArray{QJsonObject{{QStringLiteral("guid"), smsMergeCanon}}}}
+        };
+        b.ingestMessagesForTest(QJsonArray{okSmsMsg, failedImsg}, false);
+        QCOMPARE(b.messages().size(), 2);
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), true);
+
+        b.resendMessage(smsMergeCanon, realDbFailedGuid, QStringLiteral("Failed over iMessage"));
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        QCOMPARE(textSendPayloads.size(), 3);
+        QCOMPARE(textSendPayloads.at(2).value(QStringLiteral("chatGuid")).toString(), smsMergeSibling);
+
+        // Simulate poll still returning real-db-failed-1 -> must stay hidden
+        b.reconcileChatMessagesForTest(smsMergeCanon, QJsonArray{failedImsg, okSmsMsg});
+        bool resurrected = false;
+        for (const QVariant &v : b.messages()) {
+            if (v.toMap().value(QStringLiteral("guid")).toString() == realDbFailedGuid) {
+                resurrected = true;
+            }
+        }
+        QVERIFY(!resurrected);
+
+        // 2c. Attachment-only failure shows Not Delivered and retries via resendMessage(chat, failedGuid, "")
+        QImage sampleImg(64, 64, QImage::Format_RGB32);
+        sampleImg.fill(Qt::blue);
+        const QString imgPath = tempDir.filePath(QStringLiteral("retry_photo.png"));
+        QVERIFY(sampleImg.save(imgPath, "PNG"));
+
+        b.selectChat(chatA);
+        QVERIFY(b.sendAttachment(chatA, imgPath, QString()));
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        QCOMPARE(attachmentReqCount, 1);
+        QVERIFY(!b.messages().isEmpty());
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), true);
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("receiptText")).toString(), QStringLiteral("⚠ Not Delivered"));
+        const QString failedAttGuid = b.messages().last().toMap().value(QStringLiteral("guid")).toString();
+
+        // Must survive rebuild
+        b.rebuildSelectedChatMessagesForTest();
+        QVERIFY(!b.messages().isEmpty());
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("guid")).toString(), failedAttGuid);
+
+        // Click Retry (empty text!) — even if rebuildSelectedChatMessages runs right after upload
+        b.resendMessage(chatA, failedAttGuid, QString());
+        QTRY_COMPARE_WITH_TIMEOUT(attachmentReqCount, 2, 4000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 4000);
+        b.rebuildSelectedChatMessagesForTest();
+        QVERIFY(!b.messages().isEmpty());
+        QCOMPARE(b.messages().last().toMap().value(QStringLiteral("isFailed")).toBool(), false);
+        bool oldFailedAttStillPresent = false;
+        for (const QVariant &v : b.messages()) {
+            if (v.toMap().value(QStringLiteral("guid")).toString() == failedAttGuid) {
+                oldFailedAttStillPresent = true;
+            }
+        }
+        QVERIFY(!oldFailedAttStillPresent);
+
+        // 2d. Deleting a chat clears retained failed optimistic messages for that chat
+        failNextTextSend = true;
+        b.sendMessage(chatB, QStringLiteral("Fail in chat B"), QString(), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(b.sendingMessage(), false, 3000);
+        b.selectChat(chatB);
+        b.rebuildSelectedChatMessagesForTest();
+        QCOMPARE(b.messages().size(), 1);
+        b.deleteChat(chatB);
+        b.ingestChatsMetadataForTest(QJsonArray{
+            QJsonObject{{QStringLiteral("guid"), chatA}, {QStringLiteral("displayName"), QStringLiteral("Chat A")}, {QStringLiteral("style"), 45}},
+            QJsonObject{{QStringLiteral("guid"), chatB}, {QStringLiteral("displayName"), QStringLiteral("Chat B")}, {QStringLiteral("style"), 45}}
+        });
+        b.selectChat(chatB);
+        b.rebuildSelectedChatMessagesForTest();
+        QCOMPARE(b.messages().size(), 0);
     }
 
 };
